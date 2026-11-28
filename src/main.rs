@@ -16,6 +16,7 @@ mod imgtools;
 mod moto_flash;
 mod mtk;
 mod mtk_da;
+mod mtk_xflash;
 mod mtk_daloader;
 mod mtk_exploit;
 mod mtk_sla;
