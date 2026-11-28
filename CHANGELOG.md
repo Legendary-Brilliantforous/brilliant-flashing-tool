@@ -18,6 +18,14 @@
 - The same mode-aware budget is applied to SPD / UNISOC / Samsung-BROM picks
   and the SPD Detect scan polls on it before reporting "no device".
 
+### MTK / BROM factory reset (all MTK families)
+- New **Factory Reset (BROM)** action on the MTK tab: wipes userdata
+  (factory-reset grade) over BRM via the bundled MediaTek DA
+  (`mtk-screen-lock --wipe-userdata`) — the MTK-side analog of the SPD BROM
+  factory reset. The BROM wipe rides the per-SoC engine dispatch
+  (kamakiri2 / bypass paths), covering MTK5-class and MTK6 / recent-v6
+  hardware, not just the Samsung MTK (A05/A06) family.
+
 ### Battery & network diagnostics (read-only, ADB)
 
 ### AI — local FlashPilot Assistant (error, device & command awareness)
