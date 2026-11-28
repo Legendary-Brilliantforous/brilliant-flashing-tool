@@ -3829,6 +3829,23 @@ class FlashPilotWindow(
             chip="wipe",
         )
 
+    def _mtk_brom_reset(self):
+        """BROM-level reset (handshake reset) for MTK devices: send the BROM
+        USB reset so the BootROM/preloader re-handshakes cleanly. Companion
+        to the BROM factory reset / wipe — clears stuck preloader states."""
+        key = self._mtk_board_key()
+        self.log_line("[step] MTK BROM reset: sending BROM reset via selected device")
+        self._confirm_overlay(
+            self.tr("BROM Reset (MTK)"),
+            self.tr("Send a BROM-level USB reset (handshake reset) for the selected\n"
+                   "MediaTek device. The BootROM/preloader will re-enter on next\n"
+                   "handshake. Continue?"),
+            confirm_label=self.tr("Reset"),
+            on_confirm=lambda k=key: self._mtk_run(
+                ["mtk-reset", self._bus_addr_for_key(k)], timeout=30, device_key=k),
+            chip="mtk",
+        )
+
     def _mtk_board_backup(self, label):
         """Back up the device GPT over BROM to a user-picked folder."""
         da_dir = self._mtk_board_da(label, "Backup")
@@ -5080,6 +5097,26 @@ class FlashPilotWindow(
             try:
                 if f"{d['bus']}:{d['address']}" == tgt:
                     return _devices.device_key(d) or None
+            except (KeyError, TypeError):
+                continue
+        return None
+
+    def _bus_addr_for_key(self, key):
+        """`bus:addr` of the device identified by ``key`` via a fresh scan, or
+        None. Used by MTK BROM commands that take an explicit bus:addr target
+        (e.g. the BROM-level reset) while still honouring the selected device."""
+        if not key or not isinstance(key, str):
+            return None
+        try:
+            devs = bridge.detect_all() or []
+        except Exception:
+            return None
+        for d in devs:
+            if not isinstance(d, dict):
+                continue
+            try:
+                if _devices.device_key(d) == key:
+                    return f"{d['bus']}:{d['address']}"
             except (KeyError, TypeError):
                 continue
         return None

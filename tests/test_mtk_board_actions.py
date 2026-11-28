@@ -250,6 +250,30 @@ def test_mtk_brom_factory_reset_cancel_runs_nothing(board):
     assert len(rec.confirms) == 1
 
 
+def test_mtk_brom_reset_runs_brom_reset(board, monkeypatch):
+    """BROM reset (handshake reset) sends the BROM USB reset via the selected
+    MTK device."""
+    win, rec = board
+    monkeypatch.setattr(win, "_bus_addr_for_key", lambda k: "2:50")
+    win._mtk_brom_reset()
+
+    assert len(rec.runs) == 1
+    argv, kw = rec.runs[0]
+    assert argv == ["mtk-reset", "2:50"]
+    assert kw["timeout"] == 30
+    assert kw["device_key"] == KEY
+    assert rec.confirms and rec.confirms[0][3] == "mtk"
+
+
+def test_mtk_brom_reset_confirm_cancel_runs_nothing(board):
+    win, rec = board
+    rec.confirm_ok = False
+    win._mtk_brom_reset()
+
+    assert rec.runs == []
+    assert len(rec.confirms) == 1
+
+
 # ------------------------------------------------------------------ backup
 def test_backup_uses_selected_key_da_and_output_dir(board):
     win, rec = board

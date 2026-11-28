@@ -259,6 +259,7 @@ class MtkPageMixin:
             ("FRP Bypass", self._mtk_frp),
             ("Enable ADB", self._mtk_adb),
             ("Factory Reset (BROM)", self._mtk_brom_factory_reset),
+            ("BROM Reset (MTK)", self._mtk_brom_reset),
         ):
             b = QPushButton(label)
             b.setStyleSheet(_btn_ghost())
