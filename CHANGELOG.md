@@ -26,6 +26,11 @@
   (kamakiri2 / bypass paths), covering MTK5-class and MTK6 / recent-v6
   hardware, not just the Samsung MTK (A05/A06) family.
 
+### MTK / BRM reset
+- New **BROM Reset (MTK)** action on the MTK tab: sends the BRM-level USB
+  reset (handshake reset) so the BootRM/preloader re-handshakes cleanly —
+  companion to the BRM factory reset / wipe.
+
 ### Battery & network diagnostics (read-only, ADB)
 
 ### AI — local FlashPilot Assistant (error, device & command awareness)
