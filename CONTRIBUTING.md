@@ -62,6 +62,7 @@ No coding? No problem:
 - **Translations & themes** — the GUI is themable; new accent packs are easy wins.
 - **UI/UX** — mockups, accessibility passes, keyboard-shortcut design.
 - **Bug reports** — use the [bug report template](https://github.com/Legendary-Brilliantforous/flashpilot/issues/new?labels=bug&template=bug_report.yml): steps, logs, `flashpilot-bridge detect` output, device model + firmware version.
+- **AI training / knowledge** — add operation notes, failure causes, flow docs the local assistant grounds on; see [AI training](docs/ai/training.md).
 - **Code** — see below.
 
 > 💡 **New here?** Look for the **`good first issue`** label on the issue tracker —

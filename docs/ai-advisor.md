@@ -30,3 +30,13 @@ Settings → AI; keys are stored in the system keyring only.
 - A keyring backend (gnome-keyring / KWallet) for cloud providers. Local
   servers need no key.
 - `operations/` shipped with the package (retrieval corpus).
+
+## Training & contributing knowledge
+
+The assistant's answers are grounded in FlashPilot's own corpus: the flow
+registry (`src/flows.rs`), operation notes (`operations/`), design docs
+(`docs/`) and the failure-cause catalogue (`python/core/ai/errors.py`).
+
+Developers can add or correct AI knowledge — new flows, operation notes,
+failure causes — via the guide in [AI training](ai/training.md). Keep answers
+read-only; never add destructive/experimental instructions to the corpus.
