@@ -160,7 +160,9 @@ def test_send_streams_into_the_view_and_persists(test_window, ready_advisor):
     assert "why did odin fail?" in final
 
 
-def test_send_refuses_when_advisor_is_disabled(test_window, monkeypatch):
+def test_send_offline_falls_back_to_local_assistant_when_disabled(test_window, monkeypatch):
+    """No provider backend configured → the Advisor answers via the local
+    FlashPilot Assistant (offline fallback) instead of refusing outright."""
     mod = _ai_module()
     monkeypatch.setattr(mod.ai_keys, "available", lambda: (False, "no keyring"))
     calls = {"n": 0}
@@ -171,11 +173,14 @@ def test_send_refuses_when_advisor_is_disabled(test_window, monkeypatch):
     )
     win = test_window()
     win._ai_chat().clear()
-    win._ai_input.setPlainText("anything")
+    win._ai_input.setPlainText("what is the odin frp flow")
     win._ai_send()
     _settle(rounds=10)
+    # The offline fallback answers from the local KB; the provider stream is
+    # never touched.
     assert calls["n"] == 0
-    assert win._ai_chat().messages == []
+    assert win._ai_chat().messages[-1]["role"] == "assistant"
+    assert win._ai_chat().messages[-1]["content"].strip()
 
 
 def test_log_tail_returns_the_newest_lines(test_window):

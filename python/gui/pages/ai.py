@@ -675,23 +675,27 @@ class AiPageMixin:
         except Exception:  # noqa: BLE001
             pass
 
-    def _ai_ask_local(self):
-        """Answer a question from the FlashPilot Assistant's text knowledge base.
+    def _ai_answer_local(self, question, device=None, log_tail=None):
+        """Answer *question* from the FlashPilot Assistant's local KB.
 
         Grounds the answer in the live console tail, the selected device (ADB
         status and friends) and the flow registry — and corrects wrong flow-key
         commands. Still read-only: nothing here executes a flow.
+
+        Returns True when an answer was produced, False when the assistant had
+        nothing to say for this question.
         """
-        question = self._ai_input.toPlainText().strip()
         if not question:
-            return
+            return False
         try:
             flows = bridge.flow_list() or []
         except Exception:  # noqa: BLE001
             flows = []
         assistant = ai_assistant.FlashPilotAssistant.from_default(flows=flows)
-        device = self.ai_device_state()
-        log_tail = self.ai_log_tail(60)
+        if device is None:
+            device = self.ai_device_state()
+        if log_tail is None:
+            log_tail = self.ai_log_tail(60)
         result = assistant.ask(question, log_tail=log_tail, device=device, flows=flows)
         if not result.complete:
             self.show_toast(
@@ -699,7 +703,7 @@ class AiPageMixin:
                 self.tr("No matching FlashPilot knowledge yet."),
                 "warning",
             )
-            return
+            return False
         text = result.answer
         if result.corrections:
             text = "\n\n".join(result.corrections) + "\n\n" + text
@@ -713,6 +717,21 @@ class AiPageMixin:
             )
         self._ai_chat().append("assistant", text)
         self._ai_render_history()
+        return True
+
+    def _ai_ask_local(self):
+        """Answer a question from the FlashPilot Assistant's text knowledge base.
+
+        Grounds the answer in the live console tail, the selected device (ADB
+        status and friends) and the flow registry — and corrects wrong flow-key
+        commands. Still read-only: nothing here executes a flow.
+        """
+        question = self._ai_input.toPlainText().strip()
+        if not question:
+            return
+        self._ai_answer_local(
+            question, device=self.ai_device_state(), log_tail=self.ai_log_tail(60)
+        )
 
     def _ai_diagnose(self):
         prompt = self.tr(
@@ -932,8 +951,25 @@ class AiPageMixin:
             return
         ready, reason = self._ai_ready()
         if not ready:
-            self.show_toast(self.tr("Advisor unavailable"), reason, "warning")
-            self._ai_open_settings()
+            # Offline fallback: when no provider backend is available, answer
+            # from the local FlashPilot Assistant's knowledge base instead of
+            # dropping the user on settings. Still read-only — nothing executes.
+            try:
+                _log_lines = int(
+                    self.settings.value("ai_log_lines", 120, type=int) or 120
+                )
+            except (TypeError, ValueError):
+                _log_lines = 120
+            answered = self._ai_answer_local(
+                question,
+                device=self.ai_device_state()
+                if self.settings.value("ai_include_device", True, type=bool)
+                else None,
+                log_tail=self.ai_log_tail(_log_lines),
+            )
+            if not answered:
+                self.show_toast(self.tr("Advisor unavailable"), reason, "warning")
+                self._ai_open_settings()
             return
 
         cfg = self._ai_config()
