@@ -376,6 +376,26 @@ def test_format_all_wipe_data_flags(board):
     assert "Format All + wipe data" in rec.confirms[0][1]
 
 
+def test_check_only_mode_dry_runs_without_overwrite_warning(board):
+    """'Check folder only' validates the folder over BROM but must pass
+    --dry-run, never --format-all, and must not tell the user it overwrites."""
+    win, rec = board
+    rec.pick_dir = "/tmp/firmware"
+    rec.flash_mode = "check"
+    _run(win, "flash")
+
+    argv, _kw = rec.runs[0]
+    assert argv == [
+        "mtk-flash-auto", "auto", "/tmp/firmware", "--da", "auto", "--dry-run",
+    ]
+    assert "--format-all" not in argv
+    title, text, _label, chip = rec.confirms[0]
+    assert title == f"{LABEL} · Check Firmware"
+    assert "Nothing is" in text or "nothing is" in text
+    assert "OVERWRITES" not in text
+    assert chip == "info"
+
+
 # ------------------------------------------------------- info / kirin guard
 def test_info_still_routes_to_detect(board):
     win, rec = board

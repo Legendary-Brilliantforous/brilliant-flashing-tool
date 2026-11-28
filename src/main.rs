@@ -297,7 +297,7 @@ fn main() {
         }
         "mtk-flash-auto" => {
             if args.len() < 4 {
-                eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata]");
+                eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run]");
                 eprintln!("  Discovers the scatter in <folder> (a *.txt with 'partition_index'");
                 eprintln!("  and 'partition_name') unless --scatter is given; DA defaults to the");
                 eprintln!("  bundled containers. Boot-area entries are skipped unless");
@@ -305,6 +305,8 @@ fn main() {
                 eprintln!("  --format-all erases each target before download (SPFT 'Format All +");
                 eprintln!("  Download'); --erase-userdata adds userdata/cache. Sparse/LZ4 images");
                 eprintln!("  are normalized; A/B names fall back to <name>_a/<name>_b.");
+                eprintln!("  --dry-run resolves, normalizes and validates every image (including");
+                eprintln!("  the partition-fit check) but writes nothing to flash.");
                 exit(2);
             }
             let mut scatter: Option<String> = None;
@@ -331,6 +333,7 @@ fn main() {
                     }
                     "--include-boot-regions" => flash_opts.include_boot_regions = true,
                     "--format-all" => flash_opts.format_all = true,
+                    "--dry-run" => flash_opts.dry_run = true,
                     "--erase-userdata" => {
                         flash_opts.erase_userdata = true;
                         flash_opts.format_all = true; // only meaningful together
@@ -338,7 +341,8 @@ fn main() {
                     other => {
                         eprintln!(
                             "error: unknown option '{other}' (expected --scatter <path>, \
-                             --da <spec>, --include-boot-regions, --format-all, --erase-userdata)"
+                             --da <spec>, --include-boot-regions, --format-all, --erase-userdata, \
+                             --dry-run)"
                         );
                         exit(2);
                     }

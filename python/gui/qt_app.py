@@ -3890,11 +3890,15 @@ class FlashPilotWindow(
         fmt_data = box.addButton(
             self.tr("Format all + wipe data"), QMessageBox.ButtonRole.DestructiveRole)
         flash_only = box.addButton(self.tr("Flash only"), QMessageBox.ButtonRole.AcceptRole)
+        check_only = box.addButton(
+            self.tr("Check folder only (no write)"), QMessageBox.ButtonRole.ActionRole)
         cancel = box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
         clicked = box.clickedButton()
         if clicked is None or clicked is cancel:
             return ""
+        if clicked is check_only:
+            return "check"
         if clicked is fmt_data:
             return "format_data"
         if clicked is fmt_all:
@@ -3922,21 +3926,41 @@ class FlashPilotWindow(
         elif mode == "format":
             mode_flags = ["--format-all"]
             mode_label = "Format All + download"
+        elif mode == "check":
+            mode_flags = ["--dry-run"]
+            mode_label = "Check only (dry run)"
         else:
             mode_flags = []
             mode_label = "Flash only"
+        if mode == "check":
+            body = (
+                f"Mode: {mode_label}\nFolder:\n{folder}\n\n"
+                "Every image is resolved against the device GPT/scatter,\n"
+                "normalized (sparse/LZ4) and checked for fit. Nothing is\n"
+                "written to flash.\n\nContinue?"
+            )
+            title = self.tr("{label} · Check Firmware").format(label=label)
+            confirm = self.tr("Check Firmware")
+            chip = "info"
+        else:
+            body = (
+                f"Mode: {mode_label}\nFolder:\n{folder}\n\n"
+                "mtk-flash-auto matches images to partitions from the device\n"
+                "GPT/scatter and OVERWRITES those partitions. A wrong folder,\n"
+                "a mismatched model or an interrupted cable can leave the\n"
+                "phone unbootable.\n\nContinue?"
+            )
+            title = self.tr("{label} · Flash Firmware").format(label=label)
+            confirm = self.tr("Flash Firmware")
+            chip = "flash"
         self._confirm_overlay(
-            self.tr("{label} · Flash Firmware").format(label=label),
-            f"Mode: {mode_label}\nFolder:\n{folder}\n\n"
-            "mtk-flash-auto matches images to partitions from the device\n"
-            "GPT/scatter and OVERWRITES those partitions. A wrong folder,\n"
-            "a mismatched model or an interrupted cable can leave the\n"
-            "phone unbootable.\n\nContinue?",
-            confirm_label=self.tr("Flash Firmware"),
+            title,
+            body,
+            confirm_label=confirm,
             on_confirm=lambda f=folder, k=key, mf=list(mode_flags): self._mtk_run(
                 ["mtk-flash-auto", "auto", f, "--da", "auto", *mf],
                 timeout=3600, device_key=k),
-            chip="flash",
+            chip=chip,
         )
 
     def start_model_action(self, act, brand_label, meta, feature=None):

@@ -442,6 +442,10 @@ pub struct FlashOptions {
     pub format_all: bool,
     /// With `format_all`, also erase userdata/cache.
     pub erase_userdata: bool,
+    /// Preflight only: resolve, normalize and validate every image (existence,
+    /// partition fit, boot-region rules) but write nothing to flash. The
+    /// commercial-tool equivalent of a checksum/dry-run pass.
+    pub dry_run: bool,
 }
 
 /// Partition names a `--format-all` run erases before downloading: every
@@ -1609,7 +1613,7 @@ impl DaSession {
 
         // "Format All + Download": erase every resolvable target (and,
         // optionally, the data partitions) before any image is written.
-        if opts.format_all {
+        if opts.format_all && !opts.dry_run {
             let gpt: Vec<String> = gpt_names.clone().unwrap_or_default();
             let targets = format_all_targets(&scatter.entries, &gpt, opts.erase_userdata);
             if targets.is_empty() {
@@ -1754,6 +1758,19 @@ impl DaSession {
                 format_size(data.len() as u64),
                 format_hex_spaced(&data[..data.len().min(16)], 8)
             );
+            if opts.dry_run {
+                println!(
+                    "DRY RUN: would flash {} ({} bytes from {}) @0x{:x}",
+                    target_name,
+                    data.len(),
+                    file_path.file_name().unwrap_or_default().to_string_lossy(),
+                    entry.start_addr
+                );
+                flashed += 1;
+                done += entry.length;
+                progress.update(done);
+                continue;
+            }
             println!(
                 "Flashing {} ({} bytes from {})...",
                 target_name,
@@ -1788,6 +1805,11 @@ impl DaSession {
                 failed.len(),
                 failed.join("; ")
             ));
+        }
+        if opts.dry_run {
+            println!(
+                "DRY RUN complete: {flashed} image(s) resolved and validated; nothing was written to flash"
+            );
         }
         Ok(())
     }
