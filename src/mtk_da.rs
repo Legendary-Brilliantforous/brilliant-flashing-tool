@@ -450,6 +450,12 @@ pub struct FlashOptions {
     /// overwritten into this directory (`<partition>.preflash.img`) before
     /// writing it. Turns a wrong-folder flash into something restorable.
     pub backup_dir: Option<String>,
+    /// Path to a JSON checkpoint recording which partitions have been
+    /// successfully written. Used by `resume` to skip them on a re-run.
+    pub checkpoint_path: Option<String>,
+    /// Resume a previously interrupted flash: skip partitions whose checkpoint
+    /// entry matches the current image hash, and persist progress as it goes.
+    pub resume: bool,
 }
 
 /// Partition names a `--format-all` run erases before downloading: every
@@ -604,6 +610,47 @@ pub(crate) fn preflash_backup_path(
         return Err(format!("unsafe partition name for backup: {name:?}"));
     }
     Ok(dir.join(format!("{name}.preflash.img")))
+}
+
+/// One entry in a flash checkpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlashCheckpointEntry {
+    pub partition: String,
+    pub image_sha256: String,
+    pub ok: bool,
+}
+
+/// Persisted record of which partitions a flash run has completed, so an
+/// interrupted run can be resumed with `--resume` instead of reflashing
+/// everything.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlashCheckpoint {
+    pub version: u32,
+    pub entries: Vec<FlashCheckpointEntry>,
+}
+
+/// Load a checkpoint (missing or corrupt file -> None, i.e. start fresh).
+pub fn load_checkpoint(path: &str) -> Option<FlashCheckpoint> {
+    let data = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&data).ok()
+}
+
+/// Persist a checkpoint (best-effort; callers log but don't abort on failure).
+pub fn save_checkpoint(path: &str, cp: &FlashCheckpoint) -> std::result::Result<(), String> {
+    let json = serde_json::to_string_pretty(cp)
+        .map_err(|e| format!("serialize checkpoint: {e}"))?;
+    fs::write(path, json).map_err(|e| format!("write checkpoint: {e}"))
+}
+
+/// True when a partition was already written with this exact image.
+pub fn checkpoint_already_done(
+    cp: &FlashCheckpoint,
+    partition: &str,
+    image_sha: &str,
+) -> bool {
+    cp.entries
+        .iter()
+        .any(|e| e.partition == partition && e.image_sha256 == image_sha && e.ok)
 }
 
 /// Adjacent (sorted) GPT entries whose byte ranges overlap. A corrupt or
@@ -1777,7 +1824,22 @@ impl DaSession {
         let mut done: u64 = 0;
         let mut failed: Vec<String> = Vec::new();
 
-        // "Format All + Download": erase every resolvable target (and,
+        // Resume support: load any checkpoint for this run so already-written
+        // partitions can be skipped instead of reflashed.
+        let checkpoint_path = opts
+            .checkpoint_path
+            .clone()
+            .or_else(|| {
+                if opts.resume {
+                    Some(format!("{}/.flashpilot_checkpoint.json", firmware_dir))
+                } else {
+                    None
+                }
+            });
+        let mut checkpoint = checkpoint_path
+            .as_deref()
+            .and_then(load_checkpoint)
+            .unwrap_or_default();
         // optionally, the data partitions) before any image is written.
         if opts.format_all && !opts.dry_run {
             let gpt: Vec<String> = gpt_names.clone().unwrap_or_default();
@@ -1893,6 +1955,21 @@ impl DaSession {
                 failed.push(msg);
                 continue;
             }
+            let image_sha = crate::util::sha256_bytes(&data);
+
+            // Resume: skip partitions that were already written with this
+            // exact image in a previous (interrupted) run.
+            if opts.resume
+                && checkpoint_already_done(&checkpoint, &target_name, &image_sha)
+            {
+                println!(
+                    "RESUME: {target_name} already flashed with this image, skipping"
+                );
+                flashed += 1;
+                done += entry.length;
+                progress.update(done);
+                continue;
+            }
             // Brick guard: never write past the partition's GPT extent.
             if let Some(parts) = gpt_parts.as_ref() {
                 if let Some((_, part_start, part_size)) =
@@ -1999,7 +2076,27 @@ impl DaSession {
                 let msg = format!("{target_name}: {e}");
                 println!("FAILED {msg}");
                 failed.push(msg);
+                // Keep the checkpoint honest about partial progress.
+                if let Some(path) = checkpoint_path.as_deref() {
+                    checkpoint.entries.push(FlashCheckpointEntry {
+                        partition: target_name.clone(),
+                        image_sha256: image_sha.clone(),
+                        ok: false,
+                    });
+                    let _ = save_checkpoint(path, &checkpoint);
+                }
                 continue;
+            }
+            // Record success so a later --resume can skip this entry.
+            if let Some(path) = checkpoint_path.as_deref() {
+                checkpoint.entries.push(FlashCheckpointEntry {
+                    partition: target_name.clone(),
+                    image_sha256: image_sha.clone(),
+                    ok: true,
+                });
+                if let Err(e) = save_checkpoint(path, &checkpoint) {
+                    eprintln!("[mtk] warning: could not persist checkpoint: {e}");
+                }
             }
             flashed += 1;
             done += entry.length;
@@ -4397,5 +4494,47 @@ is_download: true
         assert_eq!(parse_offset_arg("64MB").unwrap(), 64 * 1024 * 1024);
         assert!(parse_offset_arg("0xzz").is_err());
         assert!(parse_offset_arg("").is_err());
+    }
+
+    #[test]
+    fn checkpoint_round_trips_and_detects_completed_entries() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("fp_checkpoint_test.json");
+        let _ = std::fs::remove_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+
+        let mut cp = FlashCheckpoint::default();
+        assert!(!checkpoint_already_done(&cp, "boot", "abc"));
+        cp.entries.push(FlashCheckpointEntry {
+            partition: "boot".to_string(),
+            image_sha256: "abc".to_string(),
+            ok: true,
+        });
+        save_checkpoint(&path_str, &cp).unwrap();
+        let loaded = load_checkpoint(&path_str).unwrap();
+        assert!(checkpoint_already_done(&loaded, "boot", "abc"));
+        // A different image hash does not count as done.
+        assert!(!checkpoint_already_done(&loaded, "boot", "def"));
+        // A failed entry does not count.
+        let mut cp2 = FlashCheckpoint::default();
+        cp2.entries.push(FlashCheckpointEntry {
+            partition: "boot".to_string(),
+            image_sha256: "abc".to_string(),
+            ok: false,
+        });
+        assert!(!checkpoint_already_done(&cp2, "boot", "abc"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checkpoint_load_returns_none_for_missing_or_corrupt() {
+        let dir = std::env::temp_dir();
+        let path = dir.join("fp_checkpoint_missing.json");
+        let _ = std::fs::remove_file(&path);
+        assert!(load_checkpoint(&path.to_string_lossy()).is_none());
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(load_checkpoint(&path.to_string_lossy()).is_none());
+        let _ = std::fs::remove_file(&path);
     }
 }

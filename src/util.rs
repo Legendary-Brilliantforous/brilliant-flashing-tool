@@ -179,7 +179,14 @@ impl Drop for ProgressReporter {
     }
 }
 
-/// Streaming SHA-256 of a file (never loads the whole file into RAM).
+/// SHA-256 of an in-memory buffer (used for image identity in checkpoints).
+pub fn sha256_bytes(data: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(data);
+    let digest: [u8; 32] = h.finalize().into();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
 pub fn sha256_file(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::Read;

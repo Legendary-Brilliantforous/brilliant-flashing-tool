@@ -343,7 +343,7 @@ fn main() {
         }
         "mtk-flash-auto" => {
             if args.len() < 4 {
-                eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run] [--backup-before-flash <dir>]");
+                eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run] [--backup-before-flash <dir>] [--resume] [--checkpoint <path>]");
                 eprintln!("  Discovers the scatter in <folder> (a *.txt with 'partition_index'");
                 eprintln!("  and 'partition_name') unless --scatter is given; DA defaults to the");
                 eprintln!("  bundled containers. Boot-area entries are skipped unless");
@@ -382,6 +382,15 @@ fn main() {
                     "--include-boot-regions" => flash_opts.include_boot_regions = true,
                     "--format-all" => flash_opts.format_all = true,
                     "--dry-run" => flash_opts.dry_run = true,
+                    "--resume" => flash_opts.resume = true,
+                    "--checkpoint" => {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("error: --checkpoint needs a path");
+                            exit(2);
+                        }
+                        flash_opts.checkpoint_path = Some(args[i].clone());
+                    }
                     "--backup-before-flash" => {
                         i += 1;
                         if i >= args.len() {
@@ -398,7 +407,7 @@ fn main() {
                         eprintln!(
                             "error: unknown option '{other}' (expected --scatter <path>, \
                              --da <spec>, --include-boot-regions, --format-all, --erase-userdata, \
-                             --dry-run)"
+                             --dry-run, --backup-before-flash <dir>, --resume, --checkpoint <path>)"
                         );
                         exit(2);
                     }
