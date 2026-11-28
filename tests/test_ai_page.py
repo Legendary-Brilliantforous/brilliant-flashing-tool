@@ -183,6 +183,20 @@ def test_send_offline_falls_back_to_local_assistant_when_disabled(test_window, m
     assert win._ai_chat().messages[-1]["content"].strip()
 
 
+def test_send_greeting_uses_local_assistant_when_advisor_is_ready(test_window, ready_advisor):
+    """Small talk is answered by the local assistant even when a provider IS
+    configured — deterministic intent, no provider round-trip."""
+    win = test_window()
+    win._on_section("ai")
+    win._ai_chat().clear()
+    win._ai_input.setPlainText("hello")
+    win._ai_send()
+    _settle(rounds=10)
+    assert ready_advisor["calls"] == 0
+    assert win._ai_chat().messages[-1]["role"] == "assistant"
+    assert "FlashPilot Assistant" in win._ai_chat().messages[-1]["content"]
+
+
 def test_log_tail_returns_the_newest_lines(test_window):
     win = test_window()
     win._log_buffer = [("info", f"line {i}") for i in range(300)]

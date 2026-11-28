@@ -119,6 +119,22 @@ def test_assistant_from_default_uses_the_real_corpus():
     assert isinstance(answer.sources, list)
 
 
+def test_assistant_intent_classifies_small_talk():
+    adv = assistant.FlashPilotAssistant(index=None)
+    assert adv.intent("hello") == "greeting"
+    assert adv.intent("hey FlashPilot") == "greeting"
+    assert adv.intent("good morning") == "greeting"
+    assert adv.intent("thanks") == "farewell"
+    assert adv.intent("what can you do?") == "capability"
+    assert adv.intent("who won the football world cup in 2022?") == "off_topic"
+
+
+def test_assistant_intent_classifies_knowledge_questions():
+    adv = assistant.FlashPilotAssistant(index=None)
+    assert adv.intent("brom preloader da") == "knowledge"
+    assert adv.intent("   ") == "empty"
+
+
 def test_assistant_flow_chunks_are_retrievable(tmp_path):
     flows = tmp_path / "flows.rs"
     _flows_file(flows)

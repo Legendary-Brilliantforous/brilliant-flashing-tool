@@ -156,6 +156,16 @@ class AiPageMixin:
             return f"AI disabled (beta) — {reason}", False
         return f"Ready (beta) · {chosen.label} · {cfg.model}", True
 
+    def _ai_assistant_intent(self, question: str, log_tail: str = "") -> str:
+        """Intent classification for the local FlashPilot Assistant."""
+        try:
+            assistant = ai_assistant.FlashPilotAssistant.from_default(
+                flows=bridge.flow_list() or []
+            )
+        except Exception:  # noqa: BLE001
+            assistant = ai_assistant.FlashPilotAssistant.from_default()
+        return assistant.intent(question, log_tail=log_tail)
+
     # ------------------------------------------------------------------
     # Page
     # ------------------------------------------------------------------
@@ -983,6 +993,20 @@ class AiPageMixin:
         device = self.ai_device_state() if include_device else None
         log_tail = self.ai_log_tail(log_lines) if include_log else ""
         history = self._ai_chat().messages
+
+        # Small talk / meta turns (greeting, farewell, capability, off-topic)
+        # are answered deterministically by the local FlashPilot Assistant —
+        # no provider round-trip, still read-only.
+        if self._ai_assistant_intent(question, log_tail) in (
+            "greeting", "farewell", "capability", "off_topic",
+        ):
+            answered = self._ai_answer_local(
+                question, device=device, log_tail=log_tail
+            )
+            if not answered:
+                self.show_toast(self.tr("Advisor unavailable"), reason, "warning")
+                self._ai_open_settings()
+            return
 
         self._ai_render_user(question, view)
         self._ai_chat().append("user", question)

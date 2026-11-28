@@ -136,6 +136,14 @@ _OFF_TOPIC_ANSWER = (
     "or paste a device console error and I'll explain the likely cause and fix."
 )
 
+_SMALL_TALK_INTENTS = ("greeting", "farewell", "capability", "off_topic")
+_ANSWERS = {
+    "greeting": _GREETING_ANSWER,
+    "farewell": _FAREWELL_ANSWER,
+    "capability": _CAPABILITY_ANSWER,
+    "off_topic": _OFF_TOPIC_ANSWER,
+}
+
 
 DEFAULT_TOP_K = 4
 DEFAULT_MAX_ANSWER_CHARS = 2400
@@ -311,6 +319,28 @@ class FlashPilotAssistant:
             complete=True,
         )
 
+    def intent(self, question: str, log_tail: str = "") -> str:
+        """Classify a user turn for the local assistant.
+
+        Returns one of ``"empty"``, ``"greeting"``, ``"farewell"``,
+        ``"capability"``, ``"off_topic"`` or ``"knowledge"`` (fall through to
+        corpus retrieval). Small-talk / meta turns never need the index.
+        """
+        question = (question or "").strip()
+        if not question:
+            return "empty"
+        if self._is_greeting(question):
+            return "greeting"
+        if self._is_farewell(question):
+            return "farewell"
+        if self._is_capability_question(question):
+            return "capability"
+        flow_tokens = self._flow_key_mentions(question)
+        error_hits = errors.match(log_tail, limit=6) if log_tail else []
+        if self._is_off_topic(question, flow_tokens, error_hits):
+            return "off_topic"
+        return "knowledge"
+
     # ------------------------------------------------------------------
     # Answering
     # ------------------------------------------------------------------
@@ -341,23 +371,15 @@ class FlashPilotAssistant:
                 question=question, answer="", sources=[], confidence=0.0, complete=False
             )
 
-        if self._is_greeting(question):
-            return self._small_talk(question, _GREETING_ANSWER)
-        if self._is_farewell(question):
-            return self._small_talk(question, _FAREWELL_ANSWER)
-        if self._is_capability_question(question):
-            return self._small_talk(question, _CAPABILITY_ANSWER)
-
-        flow_tokens = self._flow_key_mentions(question)
-        error_hits = errors.match(log_tail, limit=6) if log_tail else []
-        if self._is_off_topic(question, flow_tokens, error_hits):
-            return self._small_talk(question, _OFF_TOPIC_ANSWER)
-
+        turn_intent = self.intent(question, log_tail=log_tail)
+        if turn_intent in _SMALL_TALK_INTENTS:
+            return self._small_talk(question, _ANSWERS[turn_intent])
         if self.index is None:
             return AssistantAnswer(
                 question=question, answer="", sources=[], confidence=0.0, complete=False
             )
 
+        error_hits = errors.match(log_tail, limit=6) if log_tail else []
         hits = list(self.index.search(question, k=self.top_k))
         flow_hits, corrections = self._flow_context(question, flows, self.top_k)
         for chunk, score in flow_hits:
