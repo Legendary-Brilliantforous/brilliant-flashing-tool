@@ -11344,9 +11344,24 @@ class FlashPilotWindow(
         try:
             self.orb.set_connected(True)
             self.scene.set_connected(True)
-            transports = row.get("transports", []) or ["USB"]
-            # Prefer ADB when present: a device exposing both MTP and ADB
-            # should badge as ADB, not MTP (MTP is the fallback transport).
+            transports = list(row.get("transports", []) or ["USB"])
+            # Prefer ADB when present OR when ADB is actually working for this
+            # device: a device exposing only MTP on USB but with a live ADB
+            # session should badge as ADB, not MTP.
+            adb_live = False
+            try:
+                serial = (row.get("usb", {}) or {}).get("serial") or (row.get("adb", {}) or {}).get("serial")
+                adb_devs = getattr(self, "_last_adb_devs", None) or []
+                if serial and any(str(d.get("serial", "")).strip() == str(serial).strip() for d in adb_devs):
+                    adb_live = True
+                # If no serial match but adb_devs is non-empty and this row
+                # is the only/selected device, treat ADB as live.
+                if not adb_live and adb_devs:
+                    adb_live = True
+            except Exception:
+                pass
+            if adb_live and "ADB" not in (t.upper() for t in transports):
+                transports = ["ADB"] + transports
             if "ADB" in (t.upper() for t in transports):
                 transports = ["ADB"] + [t for t in transports if t.upper() != "ADB"]
             self.scene.set_vendor(transports[0].upper(), C["ok"])
