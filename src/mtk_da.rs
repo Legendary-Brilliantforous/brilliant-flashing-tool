@@ -434,7 +434,7 @@ pub(crate) fn flash_skip_reason(entry: &ScatterEntry) -> Option<String> {
 }
 
 /// Options for the MTK firmware flasher.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FlashOptions {
     /// Write EMMC_BOOT_1/2 scatter entries to the DA's boot-area partitions.
     pub include_boot_regions: bool,
@@ -446,6 +446,10 @@ pub struct FlashOptions {
     /// partition fit, boot-region rules) but write nothing to flash. The
     /// commercial-tool equivalent of a checksum/dry-run pass.
     pub dry_run: bool,
+    /// When set, read the current content of every region that is about to be
+    /// overwritten into this directory (`<partition>.preflash.img`) before
+    /// writing it. Turns a wrong-folder flash into something restorable.
+    pub backup_dir: Option<String>,
 }
 
 /// Partition names a `--format-all` run erases before downloading: every
@@ -536,6 +540,18 @@ pub(crate) fn check_write_fits(
         ));
     }
     Ok(())
+}
+
+/// Where a pre-flash backup of `name` goes. Path separators and `..` are
+/// rejected so a hostile GPT name cannot escape the backup directory.
+pub(crate) fn preflash_backup_path(
+    dir: &std::path::Path,
+    name: &str,
+) -> std::result::Result<std::path::PathBuf, String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Err(format!("unsafe partition name for backup: {name:?}"));
+    }
+    Ok(dir.join(format!("{name}.preflash.img")))
 }
 
 /// Adjacent (sorted) GPT entries whose byte ranges overlap. A corrupt or
@@ -1827,6 +1843,58 @@ impl DaSession {
                 done += entry.length;
                 progress.update(done);
                 continue;
+            }
+            // Optional safety net: keep the exact bytes we are about to
+            // overwrite so a wrong-folder flash can be undone.
+            if let Some(dir) = opts.backup_dir.as_deref() {
+                let dir = Path::new(dir);
+                if let Err(e) = ensure_dir(dir) {
+                    let msg = format!("{target_name}: cannot create backup dir: {e}");
+                    println!("FAILED {msg}");
+                    failed.push(msg);
+                    continue;
+                }
+                let dest = match preflash_backup_path(dir, &target_name) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        println!("FAILED {e}");
+                        failed.push(e);
+                        continue;
+                    }
+                };
+                println!(
+                    "Backing up current {} ({} bytes) -> {}...",
+                    target_name,
+                    data.len(),
+                    dest.display()
+                );
+                match self.read_partition_bytes(&target_name, entry.start_addr, data.len() as u64)
+                {
+                    Ok(prev) if prev.len() == data.len() => {
+                        if let Err(e) = fs::write(&dest, &prev) {
+                            let msg = format!("{target_name}: pre-flash backup failed: {e}");
+                            println!("FAILED {msg}");
+                            failed.push(msg);
+                            continue;
+                        }
+                    }
+                    Ok(prev) => {
+                        let msg = format!(
+                            "{target_name}: pre-flash backup short read ({} of {} bytes)",
+                            prev.len(),
+                            data.len()
+                        );
+                        println!("FAILED {msg}");
+                        failed.push(msg);
+                        continue;
+                    }
+                    Err(e) => {
+                        let msg = format!("{target_name}: pre-flash backup read failed: {e}");
+                        println!("FAILED {msg}");
+                        failed.push(msg);
+                        continue;
+                    }
+                }
             }
             println!(
                 "Flashing {} ({} bytes from {})...",
@@ -4105,5 +4173,18 @@ is_download: true
             ("b".to_string(), 0x1000, 0x1000),
         ];
         assert!(gpt_overlaps(&parts).is_empty());
+    }
+
+    #[test]
+    fn preflash_backup_path_rejects_traversal() {
+        let dir = std::path::Path::new("/tmp/bk");
+        assert_eq!(
+            preflash_backup_path(dir, "boot_a").unwrap(),
+            std::path::PathBuf::from("/tmp/bk/boot_a.preflash.img")
+        );
+        // A hostile GPT name must not escape the backup directory.
+        assert!(preflash_backup_path(dir, "../etc/passwd").is_err());
+        assert!(preflash_backup_path(dir, "a/b").is_err());
+        assert!(preflash_backup_path(dir, "").is_err());
     }
 }

@@ -297,7 +297,7 @@ fn main() {
         }
         "mtk-flash-auto" => {
             if args.len() < 4 {
-                eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run]");
+                eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run] [--backup-before-flash <dir>]");
                 eprintln!("  Discovers the scatter in <folder> (a *.txt with 'partition_index'");
                 eprintln!("  and 'partition_name') unless --scatter is given; DA defaults to the");
                 eprintln!("  bundled containers. Boot-area entries are skipped unless");
@@ -307,6 +307,8 @@ fn main() {
                 eprintln!("  are normalized; A/B names fall back to <name>_a/<name>_b.");
                 eprintln!("  --dry-run resolves, normalizes and validates every image (including");
                 eprintln!("  the partition-fit check) but writes nothing to flash.");
+                eprintln!("  --backup-before-flash <dir> dumps the exact region of every target");
+                eprintln!("  partition before overwriting it (<partition>.preflash.img).");
                 exit(2);
             }
             let mut scatter: Option<String> = None;
@@ -334,6 +336,14 @@ fn main() {
                     "--include-boot-regions" => flash_opts.include_boot_regions = true,
                     "--format-all" => flash_opts.format_all = true,
                     "--dry-run" => flash_opts.dry_run = true,
+                    "--backup-before-flash" => {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("error: --backup-before-flash needs a directory");
+                            exit(2);
+                        }
+                        flash_opts.backup_dir = Some(args[i].clone());
+                    }
                     "--erase-userdata" => {
                         flash_opts.erase_userdata = true;
                         flash_opts.format_all = true; // only meaningful together
