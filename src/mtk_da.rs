@@ -542,6 +542,58 @@ pub(crate) fn check_write_fits(
     Ok(())
 }
 
+/// Parse an offset/length argument for the raw-region commands: `0x` hex,
+/// plain decimal, or a human size such as `64MB`.
+pub(crate) fn parse_offset_arg(arg: &str) -> Result<u64> {
+    let trimmed = arg.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        return u64::from_str_radix(hex, 16).map_err(|_| {
+            BridgeError::InvalidArgument(format!("invalid hex offset: {arg:?}"))
+        });
+    }
+    parse_size(trimmed)
+}
+
+/// Split an absolute byte range into the device partitions that cover it.
+///
+/// The DA's read/write commands take a partition name plus an absolute start
+/// address, so an arbitrary offset range is expressible as one piece per
+/// covering partition. Planning is done up front: a range that falls in a gap
+/// or outside the GPT fails before anything is read or written, which is what
+/// makes this safe enough to expose as an unbrick path.
+pub(crate) fn plan_raw_region(
+    parts: &[(String, u64, u64)],
+    offset: u64,
+    length: u64,
+) -> std::result::Result<Vec<(String, u64, u64)>, String> {
+    if length == 0 {
+        return Err("raw region length is 0 (nothing to do)".to_string());
+    }
+    let end = offset
+        .checked_add(length)
+        .ok_or_else(|| format!("raw region 0x{offset:x}+{length} overflows the address space"))?;
+    let mut cursor = offset;
+    let mut out: Vec<(String, u64, u64)> = Vec::new();
+    while cursor < end {
+        let hit = parts.iter().find(|(_, start, size)| {
+            *size > 0 && *start <= cursor && cursor < start.saturating_add(*size)
+        });
+        let Some((name, start, size)) = hit else {
+            return Err(format!(
+                "offset 0x{cursor:x} is not inside any GPT partition - refusing to touch \
+                 unknown flash"
+            ));
+        };
+        let piece_end = start.saturating_add(*size).min(end);
+        out.push((name.clone(), cursor, piece_end - cursor));
+        cursor = piece_end;
+    }
+    Ok(out)
+}
+
 /// Where a pre-flash backup of `name` goes. Path separators and `..` are
 /// rejected so a hostile GPT name cannot escape the backup directory.
 pub(crate) fn preflash_backup_path(
@@ -1193,6 +1245,47 @@ impl DaSession {
             .ok_or_else(|| format!("partition '{name}' not found in device GPT"))?;
         println!("Writing '{}' @0x{:x}...", name, start);
         self.write_partition(name, *start, file_path)
+    }
+
+    /// Read an arbitrary absolute byte range, splitting it across the device
+    /// GPT partitions that cover it. Used by the unbrick path (inspect/repair
+    /// a region without knowing which partition it belongs to).
+    pub fn read_region(&self, offset: u64, length: u64) -> std::result::Result<Vec<u8>, String> {
+        let parts = self.list_gpt()?;
+        let plan = plan_raw_region(&parts, offset, length)?;
+        let mut out: Vec<u8> = Vec::with_capacity(length as usize);
+        for (name, start, len) in plan {
+            println!("Reading {name} @0x{start:x} ({} bytes)...", len);
+            let mut piece: Vec<u8> = Vec::new();
+            self.read_partition_raw(&name, start, len, &mut piece)?;
+            if piece.len() as u64 != len {
+                return Err(format!(
+                    "{name}: read {} bytes, expected {len}",
+                    piece.len()
+                ));
+            }
+            out.extend_from_slice(&piece);
+        }
+        Ok(out)
+    }
+
+    /// Write an arbitrary absolute byte range, split across covering GPT
+    /// partitions. The whole range is planned before the first write, so an
+    /// out-of-range request cannot half-apply.
+    pub fn write_region(&self, offset: u64, data: &[u8]) -> std::result::Result<(), String> {
+        if data.is_empty() {
+            return Err("refusing to write an empty raw region".to_string());
+        }
+        let parts = self.list_gpt()?;
+        let plan = plan_raw_region(&parts, offset, data.len() as u64)?;
+        let mut written = 0usize;
+        for (name, start, len) in plan {
+            println!("Writing {name} @0x{start:x} ({} bytes)...", len);
+            let end = written + len as usize;
+            self.write_partition_bytes(&name, start, &data[written..end])?;
+            written = end;
+        }
+        Ok(())
     }
 
     /// Zero-fill a named partition (by device GPT lookup). More reliable than
@@ -2789,6 +2882,70 @@ pub fn mtk_backup_gpt(target: &str, da_spec: &str, out_dir: &str) -> Result<Stri
 
 /// `mtk-flash-auto <target> <folder> [--scatter <path>] [--da <spec>]` —
 /// discover the scatter in a firmware folder (unless given), bring up the DA
+/// `mtk-raw-read <target> <da> <offset> <length> <out>` — read an arbitrary
+/// absolute flash range. The range is planned against the device GPT and read
+/// piecewise through the DA's READ_PARTITION command (name + absolute start),
+/// so no new/undocumented DA command is needed. Read-only and safe to run.
+pub fn mtk_raw_read(
+    target: &str,
+    da_spec: &str,
+    offset: u64,
+    length: u64,
+    out_path: &str,
+) -> Result<String> {
+    let opened = open_da_session(target, da_spec)?;
+    let da = opened.da;
+    let mut out = opened.log;
+    let data = da.read_region(offset, length).map_err(|e| {
+        BridgeError::Protocol(crate::error::ProtocolError::UnexpectedResponse(format!(
+            "raw read 0x{offset:x}+{length}: {e}"
+        )))
+    })?;
+    fs::write(out_path, &data)
+        .map_err(|e| BridgeError::Io(format!("write {out_path}: {e}")))?;
+    out.push(format!(
+        "Raw read complete: 0x{offset:x}..0x{:x} ({} bytes) -> {out_path}",
+        offset.saturating_add(length),
+        data.len()
+    ));
+    Ok(out.join("\n"))
+}
+
+/// `mtk-raw-write <target> <da> <offset> <file>` — write an arbitrary absolute
+/// flash range from a file. EXPERIMENTAL and destructive: the range is planned
+/// against the GPT first (gaps/unknown regions are refused), and the caller is
+/// expected to have confirmed the offset and image. Use `mtk-raw-read` to back
+/// up the same range first.
+pub fn mtk_raw_write(
+    target: &str,
+    da_spec: &str,
+    offset: u64,
+    file_path: &str,
+) -> Result<String> {
+    let data = fs::read(file_path)
+        .map_err(|e| BridgeError::Io(format!("read {file_path}: {e}")))?;
+    if data.is_empty() {
+        return Err(BridgeError::InvalidArgument(format!(
+            "refusing to write an empty file: {file_path}"
+        )));
+    }
+    let opened = open_da_session(target, da_spec)?;
+    let da = opened.da;
+    let mut out = opened.log;
+    da.write_region(offset, &data).map_err(|e| {
+        BridgeError::Protocol(crate::error::ProtocolError::CommandFailed {
+            cmd: 0xF2,
+            sub: 0,
+            reason: format!("raw write 0x{offset:x}+{}: {e}", data.len()),
+        })
+    })?;
+    out.push(format!(
+        "Raw write complete: {} bytes @0x{offset:x} from {file_path}",
+        data.len()
+    ));
+    Ok(out.join("\n"))
+}
+
 /// (bundled by default) and flash every image present. Boot-area entries are
 /// skipped, sparse/LZ4 images are normalized, and A/B slot names fall back to
 /// `<name>_a` / `<name>_b` when the plain name is absent from the GPT.
@@ -4186,5 +4343,59 @@ is_download: true
         assert!(preflash_backup_path(dir, "../etc/passwd").is_err());
         assert!(preflash_backup_path(dir, "a/b").is_err());
         assert!(preflash_backup_path(dir, "").is_err());
+    }
+
+    #[test]
+    fn raw_region_plans_pieces_across_partitions() {
+        let parts = vec![
+            ("boot_a".to_string(), 0x1000u64, 0x1000u64),
+            ("vbmeta_a".to_string(), 0x2000, 0x1000),
+            ("super".to_string(), 0x10000, 0x100000),
+        ];
+        // Fully inside one partition.
+        assert_eq!(
+            plan_raw_region(&parts, 0x1400, 0x100).unwrap(),
+            vec![("boot_a".to_string(), 0x1400, 0x100)]
+        );
+        // Exactly one whole partition.
+        assert_eq!(
+            plan_raw_region(&parts, 0x1000, 0x1000).unwrap(),
+            vec![("boot_a".to_string(), 0x1000, 0x1000)]
+        );
+        // Spans two adjacent partitions.
+        assert_eq!(
+            plan_raw_region(&parts, 0x1800, 0x1000).unwrap(),
+            vec![
+                ("boot_a".to_string(), 0x1800, 0x800),
+                ("vbmeta_a".to_string(), 0x2000, 0x800),
+            ]
+        );
+    }
+
+    #[test]
+    fn raw_region_refuses_gaps_outside_and_overflow() {
+        let parts = vec![
+            ("a".to_string(), 0x1000u64, 0x1000u64),
+            ("b".to_string(), 0x3000, 0x1000),
+        ];
+        // Gap between a and b: nothing is written.
+        assert!(plan_raw_region(&parts, 0x1F00, 0x1200).is_err());
+        // Entirely outside the table.
+        assert!(plan_raw_region(&parts, 0, 0x100).is_err());
+        // Past the last partition.
+        assert!(plan_raw_region(&parts, 0x3F00, 0x200).is_err());
+        // Zero length and address overflow are rejected up front.
+        assert!(plan_raw_region(&parts, 0x1000, 0).is_err());
+        assert!(plan_raw_region(&parts, u64::MAX - 4, 0x100).is_err());
+    }
+
+    #[test]
+    fn offset_args_accept_hex_decimal_and_sizes() {
+        assert_eq!(parse_offset_arg("0x200000").unwrap(), 0x200000);
+        assert_eq!(parse_offset_arg("0X10").unwrap(), 0x10);
+        assert_eq!(parse_offset_arg("2097152").unwrap(), 2 * 1024 * 1024);
+        assert_eq!(parse_offset_arg("64MB").unwrap(), 64 * 1024 * 1024);
+        assert!(parse_offset_arg("0xzz").is_err());
+        assert!(parse_offset_arg("").is_err());
     }
 }

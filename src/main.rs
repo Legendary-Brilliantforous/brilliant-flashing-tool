@@ -295,6 +295,52 @@ fn main() {
             }
             mtk_da::mtk_backup_gpt(&args[2], &args[3], &args[4])
         }
+        "mtk-raw-read" => {
+            if args.len() < 7 {
+                eprintln!("usage: flashpilot-bridge mtk-raw-read <target> <auto|da.bin|da_dir> <offset> <length> <out>");
+                eprintln!("  Reads an arbitrary absolute flash range (offset/length accept 0x hex,");
+                eprintln!("  decimal or 64MB-style sizes). The range is split across the GPT");
+                eprintln!("  partitions that cover it; unknown/gap regions are refused.");
+                exit(2);
+            }
+            let offset = match mtk_da::parse_offset_arg(&args[4]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit(2);
+                }
+            };
+            let length = match mtk_da::parse_offset_arg(&args[5]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit(2);
+                }
+            };
+            mtk_da::mtk_raw_read(&args[2], &args[3], offset, length, &args[6])
+        }
+        "mtk-raw-write" => {
+            if args.len() < 7 {
+                eprintln!("usage: flashpilot-bridge mtk-raw-write <target> <auto|da.bin|da_dir> <offset> <file> --i-understand");
+                eprintln!("  EXPERIMENTAL/DESTRUCTIVE: writes a file at an absolute flash offset.");
+                eprintln!("  Run mtk-raw-read on the same range first to keep a backup.");
+                exit(2);
+            }
+            if !args.iter().any(|a| a == "--i-understand") {
+                eprintln!("refusing to raw-write without --i-understand");
+                eprintln!("  This writes raw flash bytes at an absolute offset and can brick the");
+                eprintln!("  device. Read the same range with mtk-raw-read first.");
+                exit(2);
+            }
+            let offset = match mtk_da::parse_offset_arg(&args[4]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    exit(2);
+                }
+            };
+            mtk_da::mtk_raw_write(&args[2], &args[3], offset, &args[5])
+        }
         "mtk-flash-auto" => {
             if args.len() < 4 {
                 eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run] [--backup-before-flash <dir>]");
@@ -1658,6 +1704,8 @@ fn device_arg(cmd: &str, arg2: Option<&String>) -> Option<String> {
             | "mtk-frp-gpt"
             | "mtk-frp-brom"
             | "mtk-backup-gpt"
+            | "mtk-raw-read"
+            | "mtk-raw-write"
             | "mtk-flash-auto"
             | "mtk-screen-lock"
             | "mtk-adb-enable"
