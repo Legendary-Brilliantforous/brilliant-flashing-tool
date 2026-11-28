@@ -538,6 +538,23 @@ pub(crate) fn check_write_fits(
     Ok(())
 }
 
+/// Adjacent (sorted) GPT entries whose byte ranges overlap. A corrupt or
+/// aliased table means a write into one partition can land inside another,
+/// so the flasher warns before touching anything.
+pub(crate) fn gpt_overlaps(parts: &[(String, u64, u64)]) -> Vec<(String, String)> {
+    let mut sorted: Vec<&(String, u64, u64)> = parts.iter().filter(|(_, _, size)| *size > 0).collect();
+    sorted.sort_by_key(|(_, start, _)| *start);
+    let mut out: Vec<(String, String)> = Vec::new();
+    for pair in sorted.windows(2) {
+        let (a, a_start, a_size) = pair[0];
+        let (b, b_start, _) = pair[1];
+        if a_start.saturating_add(*a_size) > *b_start {
+            out.push((a.clone(), b.clone()));
+        }
+    }
+    out
+}
+
 /// File names to try for a scatter image: the exact name, then its `.lz4`
 /// (and a bare `.lz4` for `*.img` entries, as shipped by some vendors).
 pub(crate) fn image_filename_candidates(filename: &str) -> Vec<String> {
@@ -818,6 +835,14 @@ pub(crate) fn clamp_packet_size(size: usize) -> usize {
     }
 }
 
+/// True when a DA write failure looks like a bus-level glitch (worth one
+/// retry) rather than a protocol disagreement (not worth retrying).
+pub(crate) fn transient_usb_error(msg: &str) -> bool {
+    ["bulk write", "bulk read", "short read", "stalled"]
+        .iter()
+        .any(|needle| msg.contains(needle))
+}
+
 /// How long to wait for the DA's write ack after a data chunk: 10 s base plus
 /// 1 s per MiB of chunk, capped at 60 s. Slow eMMC/UFS parts need longer than
 /// the old fixed 10 s to program and acknowledge a large chunk; timing out
@@ -995,7 +1020,29 @@ impl DaSession {
 
     /// Write partition data already held in memory (after sparse expansion /
     /// lz4 decompression, so compressed bytes are never sent to flash).
+    ///
+    /// A transient USB failure restarts the partition write once: the data is
+    /// idempotent (same bytes at the same offset), and a single cable glitch
+    /// should not force the user to reflash the whole folder. Protocol-level
+    /// failures (ack mismatch) are not retried - they mean the DA disagreed,
+    /// not that the bus hiccuped.
     pub fn write_partition_bytes(
+        &self,
+        name: &str,
+        start: u64,
+        file_data: &[u8],
+    ) -> std::result::Result<(), String> {
+        match self.write_partition_bytes_once(name, start, file_data) {
+            Ok(()) => Ok(()),
+            Err(e) if transient_usb_error(&e) => {
+                eprintln!("[mtk] {name}: transient USB error ({e}); retrying this partition once");
+                self.write_partition_bytes_once(name, start, file_data)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_partition_bytes_once(
         &self,
         name: &str,
         start: u64,
@@ -1605,6 +1652,16 @@ impl DaSession {
         let gpt_names: Option<Vec<String>> = gpt_parts
             .as_ref()
             .map(|parts| parts.iter().map(|(name, _, _)| name.clone()).collect());
+        // A GPT whose entries overlap is damaged (or aliased); flashing into
+        // it can silently corrupt a neighbouring partition.
+        if let Some(parts) = gpt_parts.as_ref() {
+            for (a, b) in gpt_overlaps(parts) {
+                eprintln!(
+                    "[mtk] warning: device GPT partitions '{a}' and '{b}' overlap - verify the \
+                     partition table before flashing"
+                );
+            }
+        }
         // Progress over total downloadable size
         let total: u64 = scatter.entries.iter().map(|e| e.length).sum();
         let mut progress = ProgressReporter::new(total, 300);
@@ -4007,5 +4064,46 @@ is_download: true
             ack_timeout(1024 * 1024 * 1024),
             std::time::Duration::from_secs(60)
         );
+    }
+
+    #[test]
+    fn transient_errors_are_retried_but_protocol_errors_are_not() {
+        // Bus-level glitches: one retry is worth it.
+        assert!(transient_usb_error("bulk read: timeout (got 0/1048576 bytes)"));
+        assert!(transient_usb_error("bulk write: pipe error (wrote 4096/65536 bytes)"));
+        assert!(transient_usb_error("short read: got 3 of 2 bytes"));
+        assert!(transient_usb_error("bulk write stalled at 0/512 bytes"));
+        // The DA disagreed about the protocol: retrying would only repeat it.
+        assert!(!transient_usb_error("write ack mismatch: [F2, 01]"));
+        assert!(!transient_usb_error("read file: No such file or directory"));
+        assert!(!transient_usb_error("refusing to write 'boot': empty image"));
+    }
+
+    #[test]
+    fn gpt_overlaps_flags_only_real_collisions() {
+        let parts = vec![
+            ("preloader".to_string(), 0u64, 0x200000u64),
+            ("boot".to_string(), 0x200000, 0x4000000),
+            ("vbmeta".to_string(), 0x4200000, 0x1000),
+        ];
+        assert!(gpt_overlaps(&parts).is_empty());
+
+        // boot now runs one sector into vbmeta.
+        let parts = vec![
+            ("boot".to_string(), 0x200000u64, 0x4000000u64),
+            ("vbmeta".to_string(), 0x41FF000, 0x1000),
+        ];
+        assert_eq!(
+            gpt_overlaps(&parts),
+            vec![("boot".to_string(), "vbmeta".to_string())]
+        );
+
+        // Zero-size entries carry no extent and must not collide.
+        let parts = vec![
+            ("a".to_string(), 0u64, 0x1000u64),
+            ("zero".to_string(), 0x800, 0u64),
+            ("b".to_string(), 0x1000, 0x1000),
+        ];
+        assert!(gpt_overlaps(&parts).is_empty());
     }
 }
