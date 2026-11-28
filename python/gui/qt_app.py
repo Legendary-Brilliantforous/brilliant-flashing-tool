@@ -11350,13 +11350,14 @@ class FlashPilotWindow(
             # session should badge as ADB, not MTP.
             adb_live = False
             try:
+                # Check cached adb_devs for a serial match first.
                 serial = (row.get("usb", {}) or {}).get("serial") or (row.get("adb", {}) or {}).get("serial")
                 adb_devs = getattr(self, "_last_adb_devs", None) or []
                 if serial and any(str(d.get("serial", "")).strip() == str(serial).strip() for d in adb_devs):
                     adb_live = True
-                # If no serial match but adb_devs is non-empty and this row
-                # is the only/selected device, treat ADB as live.
-                if not adb_live and adb_devs:
+                # Fall back to the global ADB flag: if ADB was detected as
+                # available during the last scan, promote it over MTP.
+                if not adb_live and getattr(self, "_last_has_adb", False):
                     adb_live = True
             except Exception:
                 pass
