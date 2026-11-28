@@ -135,6 +135,28 @@ def test_assistant_intent_classifies_knowledge_questions():
     assert adv.intent("   ") == "empty"
 
 
+def test_assistant_uses_history_for_follow_up_questions(tmp_path):
+    ops = tmp_path / "operations"
+    (ops / "frp").mkdir(parents=True)
+    (ops / "frp" / "index.md").write_text(
+        "# FRP\n\nUse the ADB setup wizard path after authorization.\n", encoding="utf-8"
+    )
+    idx = retrieval.build_combined([str(tmp_path)], None)
+    adv = assistant.FlashPilotAssistant(index=idx)
+
+    # A bare follow-up has no grounding on its own...
+    bare = adv.ask("what about the bootloader?")
+    assert bare.complete is False
+
+    # ...but with the prior turn's context it resolves.
+    answer = adv.ask(
+        "what about the bootloader?",
+        history=["adb frp setup wizard authorization"],
+    )
+    assert answer.complete is True
+    assert "operations/frp/index.md" in answer.answer
+
+
 def test_assistant_flow_chunks_are_retrievable(tmp_path):
     flows = tmp_path / "flows.rs"
     _flows_file(flows)

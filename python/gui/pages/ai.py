@@ -685,12 +685,24 @@ class AiPageMixin:
         except Exception:  # noqa: BLE001
             pass
 
-    def _ai_answer_local(self, question, device=None, log_tail=None):
+    def _ai_local_history(self):
+        """Prior user questions, for local-assistant follow-up context."""
+        try:
+            return [
+                str(m.get("content") or "")
+                for m in self._ai_chat().messages
+                if m.get("role") == "user"
+            ]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _ai_answer_local(self, question, device=None, log_tail=None, history=None):
         """Answer *question* from the FlashPilot Assistant's local KB.
 
         Grounds the answer in the live console tail, the selected device (ADB
         status and friends) and the flow registry — and corrects wrong flow-key
-        commands. Still read-only: nothing here executes a flow.
+        commands. *history* (prior user questions) gives follow-up turns context.
+        Still read-only: nothing here executes a flow.
 
         Returns True when an answer was produced, False when the assistant had
         nothing to say for this question.
@@ -706,7 +718,9 @@ class AiPageMixin:
             device = self.ai_device_state()
         if log_tail is None:
             log_tail = self.ai_log_tail(60)
-        result = assistant.ask(question, log_tail=log_tail, device=device, flows=flows)
+        result = assistant.ask(
+            question, log_tail=log_tail, device=device, flows=flows, history=history
+        )
         if not result.complete:
             self.show_toast(
                 self.tr("Assistant has no answer"),
@@ -740,7 +754,10 @@ class AiPageMixin:
         if not question:
             return
         self._ai_answer_local(
-            question, device=self.ai_device_state(), log_tail=self.ai_log_tail(60)
+            question,
+            device=self.ai_device_state(),
+            log_tail=self.ai_log_tail(60),
+            history=self._ai_local_history(),
         )
 
     def _ai_diagnose(self):
@@ -976,6 +993,7 @@ class AiPageMixin:
                 if self.settings.value("ai_include_device", True, type=bool)
                 else None,
                 log_tail=self.ai_log_tail(_log_lines),
+                history=self._ai_local_history(),
             )
             if not answered:
                 self.show_toast(self.tr("Advisor unavailable"), reason, "warning")
@@ -1001,7 +1019,10 @@ class AiPageMixin:
             "greeting", "farewell", "capability", "off_topic",
         ):
             answered = self._ai_answer_local(
-                question, device=device, log_tail=log_tail
+                question,
+                device=device,
+                log_tail=log_tail,
+                history=self._ai_local_history(),
             )
             if not answered:
                 self.show_toast(self.tr("Advisor unavailable"), reason, "warning")

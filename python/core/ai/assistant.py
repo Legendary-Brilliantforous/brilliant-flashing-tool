@@ -351,12 +351,15 @@ class FlashPilotAssistant:
         log_tail: str = "",
         device: dict | None = None,
         flows: list[dict] | None = None,
+        history: list[str] | None = None,
     ) -> AssistantAnswer:
         """Retrieve and return a text answer for *question*.
 
         *log_tail* (console output) grounds the answer in matched known causes;
         *device* (live device state) is folded in when relevant;
-        *flows* (the flow registry) enables command correction.
+        *flows* (the flow registry) enables command correction;
+        *history* (prior user questions, oldest last) gives follow-up turns
+        context ("what about the bootloader?" after "how do I remove FRP?").
 
         Returns an :class:`AssistantAnswer` with the retrieved text (or an
         explicit "not complete" marker when nothing could be retrieved). The
@@ -381,6 +384,14 @@ class FlashPilotAssistant:
 
         error_hits = errors.match(log_tail, limit=6) if log_tail else []
         hits = list(self.index.search(question, k=self.top_k))
+        # Conversation context: rank prior turns' knowledge alongside the
+        # current question so follow-ups ("what about the bootloader?") resolve
+        # against what was already discussed.
+        for prior in (history or [])[-5:]:
+            for chunk, score in self.index.search(prior, k=self.top_k):
+                if any(existing == chunk for existing, _score in hits):
+                    continue
+                hits.append((chunk, score))
         flow_hits, corrections = self._flow_context(question, flows, self.top_k)
         for chunk, score in flow_hits:
             if any(existing == chunk for existing, _score in hits):

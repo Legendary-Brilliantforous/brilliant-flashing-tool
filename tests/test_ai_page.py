@@ -172,6 +172,9 @@ def test_send_offline_falls_back_to_local_assistant_when_disabled(test_window, m
         lambda *a, **k: calls.__setitem__("n", calls["n"] + 1),
     )
     win = test_window()
+    # Pin a key-needing preset so earlier tests' QSettings (e.g. the local
+    # preset) cannot make the advisor look ready.
+    _configure(win)
     win._ai_chat().clear()
     win._ai_input.setPlainText("what is the odin frp flow")
     win._ai_send()
