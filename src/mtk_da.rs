@@ -489,6 +489,51 @@ pub(crate) fn resolve_partition_name(name: &str, available: &[String]) -> Option
     None
 }
 
+/// Refuse a write that does not fit inside the target partition.
+///
+/// `start` is the scatter's write address and `part_start`/`part_size` come
+/// from the device GPT. Writing past the partition extent silently corrupts
+/// the next partition (often `boot` or `nvdata`), which is exactly the kind of
+/// damage that turns a flash into a brick. Commercial tools refuse the image
+/// up front; so do we. `part_size == 0` means the GPT gave us nothing usable,
+/// so the check is skipped rather than guessed.
+pub(crate) fn check_write_fits(
+    name: &str,
+    start: u64,
+    image_len: u64,
+    part_start: u64,
+    part_size: u64,
+) -> std::result::Result<(), String> {
+    if part_size == 0 {
+        return Ok(());
+    }
+    let part_end = part_start.saturating_add(part_size);
+    if start < part_start {
+        return Err(format!(
+            "{name}: write start 0x{start:x} is before the partition start 0x{part_start:x} \
+             (refusing to write outside the partition)"
+        ));
+    }
+    let end = match start.checked_add(image_len) {
+        Some(end) => end,
+        None => {
+            return Err(format!(
+                "{name}: image size {image_len} at 0x{start:x} overflows the address space"
+            ))
+        }
+    };
+    if end > part_end {
+        return Err(format!(
+            "{name}: image does not fit - 0x{start:x}..0x{end:x} ({} bytes) exceeds the \
+             partition 0x{part_start:x}..0x{part_end:x} ({} bytes) by {} bytes",
+            image_len,
+            part_size,
+            end - part_end
+        ));
+    }
+    Ok(())
+}
+
 /// File names to try for a scatter image: the exact name, then its `.lz4`
 /// (and a bare `.lz4` for `*.img` entries, as shipped by some vendors).
 pub(crate) fn image_filename_candidates(filename: &str) -> Vec<String> {
@@ -769,6 +814,15 @@ pub(crate) fn clamp_packet_size(size: usize) -> usize {
     }
 }
 
+/// How long to wait for the DA's write ack after a data chunk: 10 s base plus
+/// 1 s per MiB of chunk, capped at 60 s. Slow eMMC/UFS parts need longer than
+/// the old fixed 10 s to program and acknowledge a large chunk; timing out
+/// mid-flash is worse than waiting.
+pub(crate) fn ack_timeout(chunk_len: usize) -> std::time::Duration {
+    let extra = (chunk_len as u64) / (1024 * 1024);
+    std::time::Duration::from_secs((10 + extra).min(60))
+}
+
 pub struct DaSession {
     session: BromSession,
     da_addr: u32,
@@ -961,7 +1015,7 @@ impl DaSession {
         // Send data in configured chunks (see set_packet_size).
         for chunk in file_data.chunks(self.packet_size) {
             self.session.write(chunk)?;
-            let ack = self.session.read_exact(2, Duration::from_secs(10))?;
+            let ack = self.session.read_exact(2, ack_timeout(chunk.len()))?;
             if ack != [0xF2, 0x00] && ack != [0x00, 0x00] {
                 return Err(format!("write ack mismatch: {:02X?}", ack));
             }
@@ -1096,7 +1150,7 @@ impl DaSession {
         while remaining > 0 {
             let n = std::cmp::min(self.packet_size as u64, remaining) as usize;
             self.session.write(&chunk[..n])?;
-            let ack = self.session.read_exact(2, Duration::from_secs(10))?;
+            let ack = self.session.read_exact(2, ack_timeout(n))?;
             if ack != [0xF2, 0x00] && ack != [0x00, 0x00] {
                 return Err(format!("zero-fill ack mismatch: {:02X?}", ack));
             }
@@ -1534,15 +1588,19 @@ impl DaSession {
             format_hex(&parse_hex(&sla.n[..16]).unwrap_or_default()),
             sla.e
         );
-        // GPT names drive the A/B fallback. Without a readable GPT the exact
-        // scatter name is used (as before).
-        let gpt_names: Option<Vec<String>> = match self.list_gpt() {
-            Ok(parts) => Some(parts.into_iter().map(|(name, _, _)| name).collect()),
+        // GPT entries drive the A/B fallback and the fit check. Without a
+        // readable GPT the exact scatter name is used (as before) and no size
+        // bound is enforced (we cannot invent one).
+        let gpt_parts: Option<Vec<(String, u64, u64)>> = match self.list_gpt() {
+            Ok(parts) => Some(parts),
             Err(e) => {
                 eprintln!("[mtk] warning: device GPT unreadable ({e}); A/B slot fallback disabled");
                 None
             }
         };
+        let gpt_names: Option<Vec<String>> = gpt_parts
+            .as_ref()
+            .map(|parts| parts.iter().map(|(name, _, _)| name.clone()).collect());
         // Progress over total downloadable size
         let total: u64 = scatter.entries.iter().map(|e| e.length).sum();
         let mut progress = ProgressReporter::new(total, 300);
@@ -1664,6 +1722,24 @@ impl DaSession {
                 println!("FAILED {msg}");
                 failed.push(msg);
                 continue;
+            }
+            // Brick guard: never write past the partition's GPT extent.
+            if let Some(parts) = gpt_parts.as_ref() {
+                if let Some((_, part_start, part_size)) =
+                    parts.iter().find(|(n, _, _)| n == &target_name)
+                {
+                    if let Err(e) = check_write_fits(
+                        &target_name,
+                        entry.start_addr,
+                        data.len() as u64,
+                        *part_start,
+                        *part_size,
+                    ) {
+                        println!("FAILED {e}");
+                        failed.push(e);
+                        continue;
+                    }
+                }
             }
             // Validate hex parse round-trip for debug stability
             let hex = format_hex(entry.start_addr.to_be_bytes().as_ref());
@@ -3873,5 +3949,41 @@ is_download: true
         );
         let err = classify_da_spec("not-a-spec").unwrap_err();
         assert!(err.to_string().contains("da_spec"), "{err}");
+    }
+
+    #[test]
+    fn write_fit_check_allows_image_inside_partition() {
+        // Exact fit and a smaller image are both fine.
+        assert!(check_write_fits("boot", 0x200000, 0x4000000, 0x200000, 0x4000000).is_ok());
+        assert!(check_write_fits("boot", 0x200000, 0x1000, 0x200000, 0x4000000).is_ok());
+        // No GPT size info: the check cannot judge, so it must not block.
+        assert!(check_write_fits("boot", 0x200000, 0x4000000, 0x200000, 0).is_ok());
+    }
+
+    #[test]
+    fn write_fit_check_rejects_overrun_and_early_start() {
+        // One byte past the partition would clobber the neighbour.
+        let err = check_write_fits("boot", 0x200000, 0x4000001, 0x200000, 0x4000000).unwrap_err();
+        assert!(err.contains("does not fit"), "{err}");
+        assert!(err.contains("by 1 bytes"), "{err}");
+        // A write starting before the partition is equally unsafe.
+        let err = check_write_fits("boot", 0x100000, 0x1000, 0x200000, 0x4000000).unwrap_err();
+        assert!(err.contains("before the partition start"), "{err}");
+        // Overflowing address arithmetic is caught, not wrapped.
+        let err = check_write_fits("boot", u64::MAX - 8, 0x1000, 0, u64::MAX).unwrap_err();
+        assert!(err.contains("overflows"), "{err}");
+    }
+
+    #[test]
+    fn ack_timeout_scales_and_caps() {
+        assert_eq!(ack_timeout(0), std::time::Duration::from_secs(10));
+        assert_eq!(
+            ack_timeout(1024 * 1024),
+            std::time::Duration::from_secs(11)
+        );
+        assert_eq!(
+            ack_timeout(1024 * 1024 * 1024),
+            std::time::Duration::from_secs(60)
+        );
     }
 }

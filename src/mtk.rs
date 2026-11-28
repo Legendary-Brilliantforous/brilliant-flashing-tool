@@ -165,18 +165,80 @@ pub struct BromSession {
     out_ep: u8,
 }
 
+/// How many times a recoverable bulk transfer is retried before failing.
+const BULK_RETRIES: usize = 3;
+
+/// Write timeout scaled to the payload size: 2 s base + 1 s per 64 KiB,
+/// capped at 30 s. A 512-byte control echo keeps the original 2 s budget; a
+/// 1 MiB flash chunk gets 18 s instead of the old fixed 2 s (which timed out
+/// on slow eMMC/UFS parts).
+fn bulk_write_timeout(len: usize) -> Duration {
+    let extra = (len as u64) / (64 * 1024);
+    Duration::from_secs((2 + extra).min(30))
+}
+
+/// USB errors worth retrying: a timeout/interrupt means "not yet", a pipe
+/// error is an endpoint stall (recoverable with `clear_halt`). Device-gone
+/// and access errors are fatal — retrying only hides the real problem.
+fn recoverable_bulk_error(err: &rusb::Error) -> bool {
+    matches!(
+        err,
+        rusb::Error::Timeout | rusb::Error::Interrupted | rusb::Error::Pipe
+    )
+}
+
 impl BromSession {
     pub fn write(&self, data: &[u8]) -> std::result::Result<(), String> {
-        self.handle
-            .write_bulk(self.out_ep, data, Duration::from_secs(2))
-            .map(|_| ())
-            .map_err(|e| format!("bulk write: {e}"))
+        // Zero-length writes are the BROM keep-alive packets; they must still
+        // be sent (a ZLP), so handle them before the "all bytes written" loop.
+        if data.is_empty() {
+            return self
+                .handle
+                .write_bulk(self.out_ep, data, Duration::from_secs(2))
+                .map(|_| ())
+                .map_err(|e| format!("bulk write (keep-alive): {e}"));
+        }
+        let timeout = bulk_write_timeout(data.len());
+        let mut written = 0usize;
+        let mut attempt = 0usize;
+        while written < data.len() {
+            match self
+                .handle
+                .write_bulk(self.out_ep, &data[written..], timeout)
+            {
+                Ok(0) => {
+                    return Err(format!(
+                        "bulk write stalled at {written}/{} bytes",
+                        data.len()
+                    ))
+                }
+                Ok(n) => {
+                    written += n;
+                    attempt = 0;
+                }
+                Err(e) if attempt < BULK_RETRIES && recoverable_bulk_error(&e) => {
+                    attempt += 1;
+                    if matches!(e, rusb::Error::Pipe) {
+                        let _ = self.handle.clear_halt(self.out_ep);
+                    }
+                    std::thread::sleep(Duration::from_millis(25 * attempt as u64));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "bulk write: {e} (wrote {written}/{} bytes)",
+                        data.len()
+                    ))
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn read_exact(&self, n: usize, timeout: Duration) -> std::result::Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(n);
         let mut buf = [0u8; 512];
         let deadline = std::time::Instant::now() + timeout;
+        let mut attempt = 0usize;
         while out.len() < n {
             let remain = deadline.saturating_duration_since(std::time::Instant::now());
             if remain.is_zero() {
@@ -184,8 +246,24 @@ impl BromSession {
             }
             match self.handle.read_bulk(self.in_ep, &mut buf, remain) {
                 Ok(0) => break,
-                Ok(r) => out.extend_from_slice(&buf[..r]),
-                Err(e) => return Err(format!("bulk read: {e}")),
+                Ok(r) => {
+                    out.extend_from_slice(&buf[..r]);
+                    attempt = 0;
+                }
+                Err(e) if attempt < BULK_RETRIES && recoverable_bulk_error(&e) => {
+                    attempt += 1;
+                    if matches!(e, rusb::Error::Pipe) {
+                        let _ = self.handle.clear_halt(self.in_ep);
+                    }
+                    std::thread::sleep(Duration::from_millis(20 * attempt as u64));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "bulk read: {e} (got {}/{} bytes)",
+                        out.len(),
+                        n
+                    ))
+                }
             }
         }
         if out.len() < n {
@@ -1049,5 +1127,27 @@ mod tests {
         std::env::set_var("MTK_ALLOW_ZERO_CHECKSUM", "1");
         assert!(BromSession::checksum_matches(0x6666, 0));
         std::env::remove_var("MTK_ALLOW_ZERO_CHECKSUM");
+    }
+
+    #[test]
+    fn bulk_write_timeout_scales_with_payload_size() {
+        // Small control echoes keep the original 2 s budget.
+        assert_eq!(bulk_write_timeout(0), Duration::from_secs(2));
+        assert_eq!(bulk_write_timeout(512), Duration::from_secs(2));
+        // A 1 MiB flash chunk must not inherit the 2 s control timeout.
+        assert_eq!(bulk_write_timeout(1024 * 1024), Duration::from_secs(18));
+        // Large DA uploads are capped so a wedged endpoint still fails.
+        assert_eq!(bulk_write_timeout(64 * 1024 * 1024), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn recoverable_bulk_errors_exclude_fatal_ones() {
+        // Transient conditions are retried.
+        assert!(recoverable_bulk_error(&rusb::Error::Timeout));
+        assert!(recoverable_bulk_error(&rusb::Error::Interrupted));
+        assert!(recoverable_bulk_error(&rusb::Error::Pipe));
+        // A detached device or a permission problem must surface, not retry.
+        assert!(!recoverable_bulk_error(&rusb::Error::NoDevice));
+        assert!(!recoverable_bulk_error(&rusb::Error::Access));
     }
 }
