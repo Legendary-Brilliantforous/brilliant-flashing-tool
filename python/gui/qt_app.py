@@ -1078,6 +1078,10 @@ def _detect_mode(samsung, mtk_devs=None, adb_devs=None, fastboot=None, edl_devs=
 
     # Generic non-vendor Android (any brand that isn't Samsung/MTK/QCOM/SPD/Apple).
     if other_android:
+        # If ADB is available for this device, prefer ADB label even when the
+        # USB descriptor only exposes MTP (merged Rust rows carry no iface list).
+        if adb_devs:
+            return "ANDROID DEVICE - ADB (debug composite)"
         return _generic_android_mode(other_android[0])
 
     # Check for Samsung Download Mode (Odin mode / HID / download PIDs) FIRST
@@ -12376,8 +12380,14 @@ class FlashPilotWindow(
                                 if cd_u <= 0:
                                     continue
                                 pct = cf_u / cd_u * 100.0
-                                if 30.0 <= pct <= 120.0:
-                                    if best is None or abs(pct - 100) < abs(best - 100):
+                                # A truthful health % requires the gauge to report
+                                # *less* than design capacity. When charge_full
+                                # equals (or exceeds) charge_full_design the
+                                # kernel is not exposing degradation (common on
+                                # many phones) — treat that as "not estimable"
+                                # rather than a fake 100%.
+                                if 30.0 <= pct < 100.0:
+                                    if best is None or pct > best:
                                         best = pct
                                         cf_mah = cf_u / 1000
                                         cd_mah = cd_u / 1000
@@ -12390,6 +12400,19 @@ class FlashPilotWindow(
                             lines.append(
                                 f"   Full capacity  : {cf_mah:.0f} mAh  "
                                 f"(design {cd_mah:.0f} mAh)"
+                            )
+                        else:
+                            # Gauge reports full == design: no real degradation
+                            # data. Do not fabricate a percentage.
+                            lines.append(
+                                "   Battery health : not estimable  "
+                                "(fuel gauge reports full capacity == design "
+                                "capacity; the kernel is not exposing "
+                                "degradation on this device)"
+                            )
+                            lines.append(
+                                f"   Full capacity  : {cf / 1000:.0f} mAh  "
+                                f"(design {cd / 1000:.0f} mAh)"
                             )
                 except ValueError:
                     pass
@@ -12417,6 +12440,7 @@ class FlashPilotWindow(
                     ("Status", "/sys/class/power_supply/battery/status"),
                     ("Technology", "/sys/class/power_supply/battery/technology"),
                     ("Cycle count", "/sys/class/power_supply/battery/cycle_count"),
+                    ("Health (kernel)", "/sys/class/power_supply/battery/health"),
                 ):
                     v = _sysfs(path)
                     if v:
@@ -12521,8 +12545,10 @@ class FlashPilotWindow(
                 lines.append("the battery should be replaced.")
                 lines.append(
                     "Health is estimated from the fuel gauge (charge_full vs "
-                    "charge_full_design); when those sysfs are unreadable the "
-                    "report cannot estimate a truthful health percentage."
+                    "charge_full_design). When the gauge reports full == design "
+                    "(no degradation exposed) or the sysfs are unreadable, the "
+                    "report cannot estimate a truthful health percentage — "
+                    "cycle count and runtime are then the only indicators."
                 )
                 emit("\n".join(lines))
                 if flux:
