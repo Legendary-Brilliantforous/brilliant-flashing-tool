@@ -31,6 +31,11 @@
   reset (handshake reset) so the BootRM/preloader re-handshakes cleanly —
   companion to the BRM factory reset / wipe.
 
+### AI — offline advisor fallback
+- The Advisor's send path now falls back to the local FlashPilot Assistant
+  (offline) when no provider backend is configured, instead of dropping the
+  user straight to settings. The offline answer is still read-only.
+
 ### Battery & network diagnostics (read-only, ADB)
 
 ### AI — local FlashPilot Assistant (error, device & command awareness)
