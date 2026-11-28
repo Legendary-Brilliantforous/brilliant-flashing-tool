@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.2.5 (Assistant: small talk, off-topic, capability & intent)
+
+### AI — local FlashPilot Assistant (bug fix)
+- The assistant now recognises **small talk**: greetings (`hi`, `hey`, `hello`,
+  `good morning`, …), farewells/acks (`thanks`, `bye`, `ok`, …).
+- **Capability questions** (`what can you do?`, `who are you?`, `help`, …) get a
+  grounded capability answer instead of an empty retrieval.
+- **Off-topic questions** are politely refused from the FlashPilot-only domain
+  (flashing / FRP / lock removal / diagnostics) instead of falling through to a
+  bare "no answer".
+- Turns are classified via a new public `FlashPilotAssistant.intent()` and small
+  talk / meta turns are answered by the **local assistant** even when a provider
+  backend is configured — deterministic, read-only, no provider round-trip.
+
+### AI — developer knowledge contribution
+- New developer guide: `docs/ai/training.md` (where AI knowledge lives, how to
+  add flows / notes / failure causes, how to rebuild the local index, PR checklist).
+- `CONTRIBUTING.md` and `docs/ai-advisor.md` now point contributors at it.
+
 ## 1.2.4 (Advisor: Markdown, auto-suggest, named sessions, expanded RAG)
 
 ### Device detection & battery/network diagnostics (read-only, ADB)
