@@ -226,6 +226,30 @@ def test_screen_lock_confirm_cancel_runs_nothing(board, monkeypatch):
     assert rec.runs == []
 
 
+# ------------------------------------------------- BROM factory reset (MTK)
+def test_mtk_brom_factory_reset_runs_brom_wipe(board):
+    """BROM factory reset: wipes userdata over BROM via the bundled DA
+    (mtk-screen-lock --wipe-userdata) for the selected MTK device."""
+    win, rec = board
+    win._mtk_brom_factory_reset()
+
+    assert len(rec.runs) == 1
+    argv, kw = rec.runs[0]
+    assert argv == ["mtk-screen-lock", "auto", DA, "--wipe-userdata"]
+    assert kw["timeout"] == 1800
+    assert kw["device_key"] == KEY
+    assert rec.confirms and rec.confirms[0][3] == "wipe"
+
+
+def test_mtk_brom_factory_reset_cancel_runs_nothing(board):
+    win, rec = board
+    rec.confirm_ok = False
+    win._mtk_brom_factory_reset()
+
+    assert rec.runs == []
+    assert len(rec.confirms) == 1
+
+
 # ------------------------------------------------------------------ backup
 def test_backup_uses_selected_key_da_and_output_dir(board):
     win, rec = board

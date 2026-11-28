@@ -3804,6 +3804,31 @@ class FlashPilotWindow(
             chip="wipe" if wipe else "lock",
         )
 
+    def _mtk_brom_factory_reset(self):
+        """BROM factory reset for MTK devices (all MTK families).
+
+        Wipes userdata (factory-reset grade) over BROM via the bundled
+        MediaTek DA — the MTK-side analog of the SPD BROM factory reset.
+        The BROM wipe rides the per-SoC engine dispatch (kamakiri2 / bypass
+        paths), covering MTK5-class and MTK6 / recent-v6 hardware, not just
+        the Samsung MTK (A05/A06) family.
+        """
+        da_dir = self._mtk_board_da("Factory Reset", "Factory Reset")
+        if not da_dir:
+            return
+        key = self._mtk_board_key()
+        self.log_line("[step] MTK BROM factory reset: wiping userdata via bundled DA")
+        self._confirm_overlay(
+            self.tr("BROM Factory Reset (MTK)"),
+            self.tr("Factory reset over BROM: userdata (apps, photos, accounts) is "
+                   "erased via the bundled MediaTek DA.\n\n"
+                   "ALL USER DATA WILL BE LOST. Continue?"),
+            confirm_label=self.tr("Factory Reset"),
+            on_confirm=lambda k=key, d=da_dir: self._mtk_run(
+                ["mtk-screen-lock", "auto", d, "--wipe-userdata"], timeout=1800, device_key=k),
+            chip="wipe",
+        )
+
     def _mtk_board_backup(self, label):
         """Back up the device GPT over BROM to a user-picked folder."""
         da_dir = self._mtk_board_da(label, "Backup")
@@ -13484,17 +13509,35 @@ class FlashPilotWindow(
         """
         picked = self._choose_device(label, modes)
         if picked is None:
-            deadline = _time.monotonic() + _device_pick_wait_seconds(modes)
-            while picked is None and _time.monotonic() < deadline:
-                remaining = deadline - _time.monotonic()
+            budget = _device_pick_wait_seconds(modes)
+            if budget > 0:
+                # Timer-driven wait (NOT `_time.sleep` on the caller thread):
+                # a nested QEventLoop keeps the Qt event loop alive so the UI
+                # does not freeze while the device settles (BROM entry can take
+                # 10-30 s to enumerate before the scan finally sees it).
+                from PyQt6.QtCore import QEventLoop, QTimer
+
+                loop = QEventLoop()
+                state = {"picked": None}
+                deadline = _time.monotonic() + budget
+
+                def _tick():
+                    state["picked"] = self._choose_device(label, modes)
+                    if state["picked"] is not None or _time.monotonic() >= deadline:
+                        loop.quit()
+
+                timer = QTimer()
+                timer.setSingleShot(True)
+                timer.timeout.connect(_tick)
+                timer.start(int(min(budget, 2.5) * 1000))
                 try:
                     self._ui.line.emit(
                         f"[info] {label}: no matching device this scan "
                         "(re-enumerating?) — waiting ...")
                 except Exception:
                     pass
-                _time.sleep(min(2.5, max(0.2, remaining)))
-                picked = self._choose_device(label, modes)
+                loop.exec()
+                picked = state["picked"]
         if not picked:
             picked = self._monitor_fallback(modes)
         return picked
