@@ -563,6 +563,64 @@ pub(crate) fn parse_offset_arg(arg: &str) -> Result<u64> {
     parse_size(trimmed)
 }
 
+/// Best-effort parser for the legacy MTK "PART" partition table used by
+/// pre-GPT chips (MT65xx era). The table carries a `PART` magic, a count,
+/// and fixed 64-byte entries (name[32], start u64, size u64). The magic is
+/// scanned anywhere in `data` so a table embedded in a preloader dump is
+/// found without knowing its offset. Returns an error when no valid table is
+/// present; callers fall back to GPT parsing.
+pub(crate) fn parse_legacy_part_table(data: &[u8]) -> std::result::Result<Vec<(String, u64, u64)>, String> {
+    // "PART" magic as stored in the image (ASCII).
+    let magic: [u8; 4] = *b"PART";
+    let mut pos = 0usize;
+    while let Some(rel) = data[pos..].windows(4).position(|w| w == magic) {
+        let base = pos + rel;
+        if base + 16 > data.len() {
+            pos = base + 4;
+            continue;
+        }
+        let count = u32::from_le_bytes([data[base + 4], data[base + 5], data[base + 6], data[base + 7]]) as usize;
+        if count == 0 || count > 128 {
+            pos = base + 4;
+            continue;
+        }
+        let entries_off = base + 16;
+        let entry_size = 64usize;
+        if entries_off + count * entry_size > data.len() {
+            pos = base + 4;
+            continue;
+        }
+        let mut out: Vec<(String, u64, u64)> = Vec::new();
+        for i in 0..count {
+            let e = entries_off + i * entry_size;
+            let name_bytes = &data[e..e + 32];
+            let name = name_bytes
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as char)
+                .collect::<String>();
+            if name.is_empty() {
+                continue;
+            }
+            if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+                // Not a plausible entry; abort this candidate table.
+                out.clear();
+                break;
+            }
+            let start = u64::from_le_bytes(data[e + 32..e + 40].try_into().unwrap());
+            let size = u64::from_le_bytes(data[e + 40..e + 48].try_into().unwrap());
+            if size > 0 {
+                out.push((name, start, size));
+            }
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+        pos = base + 4;
+    }
+    Err("no legacy PART table found".to_string())
+}
+
 /// Split an absolute byte range into the device partitions that cover it.
 ///
 /// The DA's read/write commands take a partition name plus an absolute start
@@ -1251,12 +1309,15 @@ impl DaSession {
         match self.read_raw_lba0() {
             Ok(data) => match parse_gpt_disk_image(&data) {
                 Ok(parts) if !parts.is_empty() => Ok(parts),
-                Ok(_) => Err(format!(
-                    "no GPT partition readable: {last_err}; raw LBA0 held no GPT entries"
-                )),
-                Err(e) => Err(format!(
-                    "no GPT partition readable: {last_err}; raw LBA0 parse: {e}"
-                )),
+                _ => match parse_legacy_part_table(&data) {
+                    Ok(parts) if !parts.is_empty() => {
+                        eprintln!("[mtk] GPT unreadable; fell back to legacy PART table ({} entries)", parts.len());
+                        Ok(parts)
+                    }
+                    _ => Err(format!(
+                        "no GPT partition readable: {last_err}; raw LBA0 held no GPT or legacy PART entries"
+                    )),
+                },
             },
             Err(e) => Err(format!(
                 "no GPT partition readable: {last_err}; raw LBA0: {e}"
@@ -1314,6 +1375,60 @@ impl DaSession {
             out.extend_from_slice(&piece);
         }
         Ok(out)
+    }
+
+    /// EXPERIMENTAL: read `length` bytes from an absolute flash offset using the
+    /// DA's xflash READ_FLASH command (0xC4, big-endian addr+length). Derived
+    /// from mtkclient's xflash protocol and NOT verified on hardware here -
+    /// prefer `read_region` (partition-name based) unless you know the DA
+    /// supports xflash.
+    pub fn xflash_read(&self, addr: u64, length: u64) -> std::result::Result<Vec<u8>, String> {
+        if length == 0 {
+            return Err("xflash read length is 0".to_string());
+        }
+        let mut payload = Vec::with_capacity(12);
+        payload.extend_from_slice(&addr.to_be_bytes());
+        payload.extend_from_slice(&(length as u32).to_be_bytes());
+        self.send_cmd(0xC4, &payload, 0)?;
+        let mut out = Vec::with_capacity(length as usize);
+        let mut total = 0usize;
+        while (total as u64) < length {
+            let chunk = std::cmp::min(64 * 1024usize, (length as usize) - total);
+            let bytes = self.session.read_exact(chunk, Duration::from_secs(10))?;
+            if bytes.is_empty() {
+                return Err(format!(
+                    "xflash read short: got {total} of {length} bytes"
+                ));
+            }
+            out.extend_from_slice(&bytes);
+            total += bytes.len();
+        }
+        Ok(out)
+    }
+
+    /// EXPERIMENTAL: write `data` to an absolute flash offset using the DA's
+    /// xflash WRITE_FLASH command (0xD4, big-endian addr+length). Derived from
+    /// mtkclient and NOT verified on hardware here. Destructive - callers must
+    /// gate this behind explicit confirmation.
+    pub fn xflash_write(&self, addr: u64, data: &[u8]) -> std::result::Result<(), String> {
+        if data.is_empty() {
+            return Err("refusing to xflash-write an empty buffer".to_string());
+        }
+        let mut payload = Vec::with_capacity(12);
+        payload.extend_from_slice(&addr.to_be_bytes());
+        payload.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        self.send_cmd(0xD4, &payload, 0)?;
+        let mut written = 0usize;
+        while written < data.len() {
+            let chunk = std::cmp::min(self.packet_size, data.len() - written);
+            self.session.write(&data[written..written + chunk])?;
+            let ack = self.session.read_exact(2, ack_timeout(chunk))?;
+            if ack != [0x00, 0x00] && ack != [0xD4, 0x00] {
+                return Err(format!("xflash write ack mismatch: {:02X?}", ack));
+            }
+            written += chunk;
+        }
+        Ok(())
     }
 
     /// Write an arbitrary absolute byte range, split across covering GPT
@@ -3043,6 +3158,81 @@ pub fn mtk_raw_write(
     Ok(out.join("\n"))
 }
 
+/// `mtk-da2-upload <target> <da1> <da2>` — upload a second-stage DA over an
+/// already-live first-stage DA. EXPERIMENTAL: reuses the DA's SEND_DA/JUMP_DA
+/// path; derived from mtkclient and not verified on hardware here.
+pub fn mtk_da2_upload(target: &str, da1: &str, da2: &str) -> Result<String> {
+    let opened = open_da_session(target, da1)?;
+    let mut da = opened.da;
+    let mut out = opened.log;
+    da.upload_da(da2, 0).map_err(|e| {
+        BridgeError::Protocol(crate::error::ProtocolError::CommandFailed {
+            cmd: 0xD7,
+            sub: 0,
+            reason: format!("DA stage2 upload: {e}"),
+        })
+    })?;
+    out.push(format!("DA stage2 uploaded from {da2}"));
+    Ok(out.join("\\n"))
+}
+
+/// `mtk-xflash-read <target> <da> <offset> <length> <out>` — read an absolute
+/// flash offset via the DA's xflash READ_FLASH (0xC4). EXPERIMENTAL.
+pub fn mtk_xflash_read(
+    target: &str,
+    da_spec: &str,
+    offset: u64,
+    length: u64,
+    out_path: &str,
+) -> Result<String> {
+    let opened = open_da_session(target, da_spec)?;
+    let da = opened.da;
+    let mut out = opened.log;
+    let data = da.xflash_read(offset, length).map_err(|e| {
+        BridgeError::Protocol(crate::error::ProtocolError::UnexpectedResponse(format!(
+            "xflash read 0x{offset:x}+{length}: {e}"
+        )))
+    })?;
+    fs::write(out_path, &data).map_err(|e| BridgeError::Io(format!("write {out_path}: {e}")))?;
+    out.push(format!(
+        "xflash read complete: 0x{offset:x}..0x{:x} ({} bytes) -> {out_path}",
+        offset.saturating_add(length),
+        data.len()
+    ));
+    Ok(out.join("\\n"))
+}
+
+/// `mtk-xflash-write <target> <da> <offset> <file>` — write an absolute flash
+/// offset via the DA's xflash WRITE_FLASH (0xD4). EXPERIMENTAL/DESTRUCTIVE.
+pub fn mtk_xflash_write(
+    target: &str,
+    da_spec: &str,
+    offset: u64,
+    file_path: &str,
+) -> Result<String> {
+    let data = fs::read(file_path).map_err(|e| BridgeError::Io(format!("read {file_path}: {e}")))?;
+    if data.is_empty() {
+        return Err(BridgeError::InvalidArgument(format!(
+            "refusing to write an empty file: {file_path}"
+        )));
+    }
+    let opened = open_da_session(target, da_spec)?;
+    let da = opened.da;
+    let mut out = opened.log;
+    da.xflash_write(offset, &data).map_err(|e| {
+        BridgeError::Protocol(crate::error::ProtocolError::CommandFailed {
+            cmd: 0xD4,
+            sub: 0,
+            reason: format!("xflash write 0x{offset:x}+{}: {e}", data.len()),
+        })
+    })?;
+    out.push(format!(
+        "xflash write complete: {} bytes @0x{offset:x} from {file_path}",
+        data.len()
+    ));
+    Ok(out.join("\\n"))
+}
+
 /// (bundled by default) and flash every image present. Boot-area entries are
 /// skipped, sparse/LZ4 images are normalized, and A/B slot names fall back to
 /// `<name>_a` / `<name>_b` when the plain name is absent from the GPT.
@@ -4536,5 +4726,42 @@ is_download: true
         std::fs::write(&path, "{ not json").unwrap();
         assert!(load_checkpoint(&path.to_string_lossy()).is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_part_table_parses_embedded_table() {
+        // Build a synthetic PART table embedded in a larger buffer.
+        let mut buf = vec![0u8; 64];
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        // entry 0: "boot" @ 0x1000 size 0x2000
+        let mut e0 = vec![0u8; 64];
+        e0[..4].copy_from_slice(b"boot");
+        e0[32..40].copy_from_slice(&0x1000u64.to_le_bytes());
+        e0[40..48].copy_from_slice(&0x2000u64.to_le_bytes());
+        buf.extend_from_slice(&e0);
+        // entry 1: "userdata" @ 0x100000 size 0x1000000
+        let mut e1 = vec![0u8; 64];
+        e1[..8].copy_from_slice(b"userdata");
+        e1[32..40].copy_from_slice(&0x100000u64.to_le_bytes());
+        e1[40..48].copy_from_slice(&0x1000000u64.to_le_bytes());
+        buf.extend_from_slice(&e1);
+
+        let parts = parse_legacy_part_table(&buf).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0], ("boot".to_string(), 0x1000, 0x2000));
+        assert_eq!(parts[1], ("userdata".to_string(), 0x100000, 0x1000000));
+    }
+
+    #[test]
+    fn legacy_part_table_rejects_garbage() {
+        assert!(parse_legacy_part_table(&[0u8; 256]).is_err());
+        // Bad count (too large) is rejected.
+        let mut buf = vec![0u8; 64];
+        buf.extend_from_slice(b"PART");
+        buf.extend_from_slice(&10000u32.to_le_bytes());
+        assert!(parse_legacy_part_table(&buf).is_err());
     }
 }

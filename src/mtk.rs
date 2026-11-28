@@ -1008,6 +1008,47 @@ pub fn brom_mem_probe(session: &BromSession) -> Result<String> {
     Ok(serde_json::json!({"mem_probe": out}).to_string())
 }
 
+/// RAM read/write/verify self-test over BROM. Touches only internal SRAM
+/// (never flash), so it is safe to run on a live device. Returns all_ok=false
+/// on any mismatch or transfer error.
+pub fn brom_mem_test(session: &BromSession) -> Result<String> {
+    let mut out: Vec<String> = Vec::new();
+    let addrs: &[u32] = &[0x100600, 0x100610, 0x100620];
+    let patterns: &[u32] = &[0x12345678, 0xA5A5A5A5, 0x00000000, 0xFFFFFFFF];
+    let mut all_ok = true;
+    for &addr in addrs {
+        for &pat in patterns {
+            if let Err(e) = session.write32(addr, &[pat]) {
+                out.push(format!("write32@0x{addr:08x} fail: {e}"));
+                all_ok = false;
+                continue;
+            }
+            match session.read32(addr, 1) {
+                Ok(bytes) if bytes.len() >= 4 => {
+                    let got = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    if got == pat {
+                        out.push(format!("0x{addr:08x}: 0x{pat:08x} OK"));
+                    } else {
+                        out.push(format!(
+                            "0x{addr:08x}: MISMATCH wrote 0x{pat:08x} read 0x{got:08x}"
+                        ));
+                        all_ok = false;
+                    }
+                }
+                Ok(_) => {
+                    out.push(format!("read32@0x{addr:08x}: short read"));
+                    all_ok = false;
+                }
+                Err(e) => {
+                    out.push(format!("read32@0x{addr:08x} fail: {e}"));
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!({"mem_test": out, "all_ok": all_ok}).to_string())
+}
+
 pub fn mtk_reset_device_cli(target: &str) -> Result<String> {
     let devices = usb::collect_devices(None).map_err(|e| e.to_string())?;
     let dev = devices

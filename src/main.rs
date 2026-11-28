@@ -341,6 +341,54 @@ fn main() {
             };
             mtk_da::mtk_raw_write(&args[2], &args[3], offset, &args[5])
         }
+        "mtk-da2-upload" => {
+            if args.len() < 5 {
+                eprintln!("usage: flashpilot-bridge mtk-da2-upload <target> <da1> <da2>");
+                eprintln!("  EXPERIMENTAL: uploads a second-stage DA over a live first-stage DA.");
+                exit(2);
+            }
+            (|| -> crate::error::Result<String> {
+                mtk_da::mtk_da2_upload(&args[2], &args[3], &args[4])
+            })()
+        }
+        "mtk-xflash-read" => {
+            if args.len() < 7 {
+                eprintln!("usage: flashpilot-bridge mtk-xflash-read <target> <auto|da.bin|da_dir> <offset> <length> <out> --i-understand");
+                exit(2);
+            }
+            if !args.iter().any(|a| a == "--i-understand") {
+                eprintln!("refusing to xflash-read without --i-understand");
+                exit(2);
+            }
+            let offset = match mtk_da::parse_offset_arg(&args[4]) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("error: {e}"); exit(2); }
+            };
+            let length = match mtk_da::parse_offset_arg(&args[5]) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("error: {e}"); exit(2); }
+            };
+            (|| -> crate::error::Result<String> {
+                mtk_da::mtk_xflash_read(&args[2], &args[3], offset, length, &args[6])
+            })()
+        }
+        "mtk-xflash-write" => {
+            if args.len() < 7 {
+                eprintln!("usage: flashpilot-bridge mtk-xflash-write <target> <auto|da.bin|da_dir> <offset> <file> --i-understand");
+                exit(2);
+            }
+            if !args.iter().any(|a| a == "--i-understand") {
+                eprintln!("refusing to xflash-write without --i-understand");
+                exit(2);
+            }
+            let offset = match mtk_da::parse_offset_arg(&args[4]) {
+                Ok(v) => v,
+                Err(e) => { eprintln!("error: {e}"); exit(2); }
+            };
+            (|| -> crate::error::Result<String> {
+                mtk_da::mtk_xflash_write(&args[2], &args[3], offset, &args[5])
+            })()
+        }
         "mtk-flash-auto" => {
             if args.len() < 4 {
                 eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run] [--backup-before-flash <dir>] [--resume] [--checkpoint <path>]");
@@ -769,6 +817,19 @@ fn main() {
                 let sess =
                     mtk::brom_handshake(&dev, iface, in_ep, out_ep).map_err(|e| e.to_string())?;
                 mtk::brom_mem_probe(&sess)
+            })()
+        }
+        "mtk-mem-test" => {
+            if args.len() < 3 {
+                eprintln!("usage: flashpilot-bridge mtk-mem-test <target>");
+                exit(2);
+            }
+            (|| -> crate::error::Result<String> {
+                let dev = mtk_da::find_mtk_dev(&args[2])?;
+                let (iface, in_ep, out_ep) = mtk::find_bulk(&dev).ok_or("no bulk endpoints")?;
+                let sess =
+                    mtk::brom_handshake(&dev, iface, in_ep, out_ep).map_err(|e| e.to_string())?;
+                mtk::brom_mem_test(&sess)
             })()
         }
         "mtk-reset" => {
@@ -1715,6 +1776,9 @@ fn device_arg(cmd: &str, arg2: Option<&String>) -> Option<String> {
             | "mtk-backup-gpt"
             | "mtk-raw-read"
             | "mtk-raw-write"
+            | "mtk-da2-upload"
+            | "mtk-xflash-read"
+            | "mtk-xflash-write"
             | "mtk-flash-auto"
             | "mtk-screen-lock"
             | "mtk-adb-enable"
@@ -1728,6 +1792,7 @@ fn device_arg(cmd: &str, arg2: Option<&String>) -> Option<String> {
             | "mtk-crash-brom"
             | "mtk-brom-exploit"
             | "mtk-mem-probe"
+            | "mtk-mem-test"
             | "mtk-reset"
             | "qcom-sahara"
             | "qcom-firehose"
