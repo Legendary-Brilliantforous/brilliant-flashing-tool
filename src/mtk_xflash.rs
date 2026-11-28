@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! XFlash protocol implementation for MediaTek devices.
 //!
 //! This is the *second* (newer) DA protocol used by mtkclient, layered on top
@@ -14,7 +15,6 @@
 
 use crate::mtk::BromSession;
 use std::time::Duration;
-#![allow(dead_code)]
 
 /// XFlash packet magic.
 pub const MAGIC: u32 = 0xFEEEEEEF;
@@ -422,6 +422,402 @@ impl XFlashSession {
         Vec::new()
     }
 
+    /// Send CMD_READ_DATA params and return true on success.
+    pub fn cmd_read_data(&self, addr: u64, size: u64, storage: u32, parttype: u32) -> bool {
+        if !self.xsend(&[], cmd::READ_DATA) {
+            return false;
+        }
+        if self.status() != 0 {
+            return false;
+        }
+        // param: storage u32, parttype u32, addr u64, size u64, + 8 u32 nandext (zeros)
+        let mut param = Vec::with_capacity(4 + 4 + 8 + 8 + 8 * 4);
+        param.extend_from_slice(&storage.to_le_bytes());
+        param.extend_from_slice(&parttype.to_le_bytes());
+        param.extend_from_slice(&addr.to_le_bytes());
+        param.extend_from_slice(&size.to_le_bytes());
+        for _ in 0..8 {
+            param.extend_from_slice(&0u32.to_le_bytes());
+        }
+        // send_param: chunked write of param blob with 12-byte header
+        let mut pkt = Vec::with_capacity(12);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes()); // DT_PROTOCOL_FLOW
+        pkt.extend_from_slice(&(param.len() as u32).to_le_bytes());
+        if self.session.write(&pkt).is_err() {
+            return false;
+        }
+        if self.session.write(&param).is_err() {
+            return false;
+        }
+        self.status() == 0
+    }
+
+    /// Read `length` bytes from an absolute flash offset using the xflash
+    /// READ_DATA protocol (0xFEEEEEEF-framed, chunked, with per-chunk ack).
+    /// Defaults to eMMC user partition (storage=1, parttype=8).
+    pub fn readflash(&self, addr: u64, length: u64) -> Result<Vec<u8>, String> {
+        self.readflash_typed(addr, length, 1, 8)
+    }
+
+    pub fn readflash_typed(&self, addr: u64, length: u64, storage: u32, parttype: u32) -> Result<Vec<u8>, String> {
+        if length == 0 {
+            return Err("readflash length is 0".to_string());
+        }
+        if !self.cmd_read_data(addr, length, storage, parttype) {
+            return Err("cmd_read_data failed".to_string());
+        }
+        let mut buffer: Vec<u8> = Vec::with_capacity(length as usize);
+        let mut bytesread: u64 = 0;
+        let mut bytestoread = length;
+        while bytestoread > 0 {
+            let hdr = self.session.read_exact(12, Duration::from_secs(5))?;
+            if hdr.len() < 12 {
+                return Err(format!("short header at 0x{:x}", bytesread));
+            }
+            let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            if magic != MAGIC {
+                return Err(format!("bad magic 0x{:08x} at 0x{:x}", magic, bytesread));
+            }
+            let slength = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+            if slength == 0 {
+                break;
+            }
+            // read the chunk
+            let mut chunk = Vec::with_capacity(slength);
+            let mut rem = slength;
+            while rem > 0 {
+                let to_read = rem.min(self.read_packet_length).min(0x400000);
+                let data = self.session.read_exact(to_read, Duration::from_secs(10))?;
+                if data.is_empty() {
+                    return Err(format!("USB read failed at 0x{:x}", bytesread));
+                }
+                chunk.extend_from_slice(&data);
+                rem -= data.len();
+            }
+            if slength > 4 {
+                buffer.extend_from_slice(&chunk);
+                self.ack(false);
+                let ld = chunk.len() as u64;
+                bytesread += ld;
+                bytestoread = bytestoread.saturating_sub(ld);
+            } else if slength == 4 {
+                // status flag
+                if chunk.len() >= 4 {
+                    let flag = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if flag != 0 {
+                        return Err(format!("read completed with error status 0x{:x}", flag));
+                    }
+                }
+            } else {
+                return Err("invalid slength".to_string());
+            }
+        }
+        // final ack
+        if let Ok(hdr) = self.session.read_exact(12, Duration::from_secs(5)) {
+            if hdr.len() >= 12 {
+                let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+                if magic == MAGIC {
+                    let slen = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+                    if slen >= 4 {
+                        let _ = self.session.read_exact(slen, Duration::from_secs(5));
+                    }
+                }
+            }
+        }
+        Ok(buffer)
+    }
+
+    /// Send CMD_WRITE_DATA params and return true on success.
+    pub fn cmd_write_data(&self, addr: u64, size: u64, storage: u32, parttype: u32) -> bool {
+        if !self.xsend(&[], cmd::WRITE_DATA) {
+            return false;
+        }
+        if self.status() != 0 {
+            return false;
+        }
+        let mut param = Vec::with_capacity(4 + 4 + 8 + 8 + 8 * 4);
+        param.extend_from_slice(&storage.to_le_bytes());
+        param.extend_from_slice(&parttype.to_le_bytes());
+        param.extend_from_slice(&addr.to_le_bytes());
+        param.extend_from_slice(&size.to_le_bytes());
+        for _ in 0..8 {
+            param.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let mut pkt = Vec::with_capacity(12);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&(param.len() as u32).to_le_bytes());
+        if self.session.write(&pkt).is_err() {
+            return false;
+        }
+        if self.session.write(&param).is_err() {
+            return false;
+        }
+        self.status() == 0
+    }
+
+    /// Write `data` to an absolute flash offset using the xflash WRITE_DATA
+    /// protocol (0xFEEEEEEF-framed, chunked, with per-chunk checksum + ack).
+    pub fn writeflash(&self, addr: u64, data: &[u8]) -> Result<(), String> {
+        self.writeflash_typed(addr, data, 1, 8)
+    }
+
+    pub fn writeflash_typed(&self, addr: u64, data: &[u8], storage: u32, parttype: u32) -> Result<(), String> {
+        if data.is_empty() {
+            return Err("writeflash: empty buffer".to_string());
+        }
+        let mut length = data.len() as u64;
+        // pad to 512
+        let fill = if length % 512 != 0 { 512 - (length % 512) } else { 0 };
+        length += fill;
+        if !self.cmd_write_data(addr, length, storage, parttype) {
+            return Err("cmd_write_data failed".to_string());
+        }
+        let mut pos = 0usize;
+        let mut bytestowrite = length as usize;
+        while bytestowrite > 0 {
+            let dsize = bytestowrite.min(self.write_packet_length);
+            let mut chunk = vec![0u8; dsize];
+            let src_end = (pos + dsize).min(data.len());
+            if pos < data.len() {
+                let n = src_end - pos;
+                chunk[..n].copy_from_slice(&data[pos..src_end]);
+            }
+            // pad remainder with zeros (fill)
+            // checksum = sum of chunk bytes & 0xFFFF
+            let checksum: u32 = chunk.iter().map(|&b| b as u32).sum::<u32>() & 0xFFFF;
+            // send_param: [0, checksum, chunk]
+            let mut param = Vec::with_capacity(4 + 4 + chunk.len());
+            param.extend_from_slice(&0u32.to_le_bytes());
+            param.extend_from_slice(&checksum.to_le_bytes());
+            param.extend_from_slice(&chunk);
+            let mut pkt = Vec::with_capacity(12);
+            pkt.extend_from_slice(&MAGIC.to_le_bytes());
+            pkt.extend_from_slice(&1u32.to_le_bytes());
+            pkt.extend_from_slice(&(param.len() as u32).to_le_bytes());
+            if self.session.write(&pkt).is_err() {
+                return Err(format!("write header failed at 0x{:x}", pos));
+            }
+            if self.session.write(&param).is_err() {
+                return Err(format!("write data failed at 0x{:x}", pos));
+            }
+            let st = self.status();
+            if st != 0 {
+                return Err(format!("write status 0x{:x} at 0x{:x}", st, pos));
+            }
+            bytestowrite -= dsize;
+            pos += dsize;
+        }
+        // CC_OPTIONAL_DOWNLOAD_ACT
+        let _ = self.send_devctrl(cmd::CC_OPTIONAL_DOWNLOAD_ACT, None);
+        Ok(())
+    }
+
+    /// Format a flash region (xflash FORMAT). Returns true on success.
+    pub fn formatflash(&self, addr: u64, length: u64) -> bool {
+        if !self.xsend(&[], cmd::FORMAT) {
+            return false;
+        }
+        if self.status() != 0 {
+            return false;
+        }
+        // param: storage u32, parttype u32, addr u64, length u64, + 8 u32 nandext
+        // Default to emmc user (storage=1, parttype=8).
+        let mut param = Vec::with_capacity(4 + 4 + 8 + 8 + 8 * 4);
+        param.extend_from_slice(&1u32.to_le_bytes());
+        param.extend_from_slice(&8u32.to_le_bytes());
+        param.extend_from_slice(&addr.to_le_bytes());
+        param.extend_from_slice(&length.to_le_bytes());
+        for _ in 0..8 {
+            param.extend_from_slice(&0u32.to_le_bytes());
+        }
+        let mut pkt = Vec::with_capacity(12);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&(param.len() as u32).to_le_bytes());
+        if self.session.write(&pkt).is_err() {
+            return false;
+        }
+        if self.session.write(&param).is_err() {
+            return false;
+        }
+        let mut status = self.status();
+        while status == 0x40040004 {
+            // STATUS_CONTINUE: sleep then ack
+            std::thread::sleep(Duration::from_millis(10));
+            status = self.ack(true);
+        }
+        status == 0x40040005 || status == 0
+    }
+
+    /// Sync command (xflash SYNC_SIGNAL).
+    pub fn sync(&self) -> bool {
+        self.xsend(&[], SYNC_SIGNAL)
+    }
+
+    /// Setup environment (log level, channel, OS, ufs provision).
+    pub fn setup_env(&self) -> bool {
+        if !self.xsend(&[], cmd::SETUP_ENVIRONMENT) {
+            return false;
+        }
+        // full param is 5 dwords; send zeros
+        let p = vec![0u8; 5 * 4];
+        let mut pkt = Vec::with_capacity(12);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        if self.session.write(&pkt).is_err() {
+            return false;
+        }
+        if self.session.write(&p).is_err() {
+            return false;
+        }
+        self.status() == 0
+    }
+
+    /// Setup hardware init params (no config).
+    pub fn setup_hw_init(&self) -> bool {
+        if !self.xsend(&[], cmd::SETUP_HW_INIT_PARAMS) {
+            return false;
+        }
+        let param = 0u32.to_le_bytes();
+        let mut pkt = Vec::with_capacity(12);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&(param.len() as u32).to_le_bytes());
+        if self.session.write(&pkt).is_err() {
+            return false;
+        }
+        if self.session.write(&param).is_err() {
+            return false;
+        }
+        self.status() == 0
+    }
+
+    /// Boot to a stage-2 address: send BOOT_TO cmd, then addr+length, then data.
+    pub fn boot_to(&self, addr: u64, data: &[u8]) -> bool {
+        if !self.xsend(&[], cmd::BOOT_TO) {
+            return false;
+        }
+        if self.status() != 0 {
+            return false;
+        }
+        let param = {
+            let mut v = Vec::with_capacity(16);
+            v.extend_from_slice(&addr.to_le_bytes());
+            v.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            v
+        };
+        let mut pkt = Vec::with_capacity(12);
+        pkt.extend_from_slice(&MAGIC.to_le_bytes());
+        pkt.extend_from_slice(&1u32.to_le_bytes());
+        pkt.extend_from_slice(&(param.len() as u32).to_le_bytes());
+        if self.session.write(&pkt).is_err() {
+            return false;
+        }
+        if self.session.write(&param).is_err() {
+            return false;
+        }
+        // send_data: chunked write of data
+        let mut bytestowrite = data.len();
+        let mut pos = 0usize;
+        while bytestowrite > 0 {
+            let maxout = 0x200usize.min(bytestowrite);
+            let chunk = &data[pos..pos + maxout];
+            let mut pkt2 = Vec::with_capacity(12);
+            pkt2.extend_from_slice(&MAGIC.to_le_bytes());
+            pkt2.extend_from_slice(&1u32.to_le_bytes()); // DT_PROTOCOL_FLOW
+            pkt2.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            if self.session.write(&pkt2).is_err() {
+                return false;
+            }
+            if self.session.write(chunk).is_err() {
+                return false;
+            }
+            bytestowrite -= maxout;
+            pos += maxout;
+        }
+        // final status
+        let status = self.status();
+        status == 0 || status == 0x434E5953u32 as i32
+    }
+
+    /// Populate storage info from the device (emmc/ufs/nand/nor/ram).
+    pub fn reinit(&mut self) {
+        // ram info
+        let resp = self.send_devctrl(cmd::GET_RAM_INFO, None);
+        if !resp.is_empty() {
+            if let Some((sram, dram)) = parse_ram_info(&resp) {
+                self.storage.sram = Some(sram);
+                self.storage.dram = Some(dram);
+            }
+        }
+        // emmc
+        let resp = self.send_devctrl(cmd::GET_EMMC_INFO, None);
+        if !resp.is_empty() {
+            if let Some(info) = parse_emmc_info(&resp) {
+                if info.storage_type != 0 {
+                    self.storage.flashtype = "emmc".to_string();
+                    self.storage.emmc = Some(info);
+                }
+            }
+        }
+        // ufs
+        let resp = self.send_devctrl(cmd::GET_UFS_INFO, None);
+        if !resp.is_empty() {
+            if let Some(info) = parse_ufs_info(&resp) {
+                if info.storage_type != 0 && self.storage.flashtype.is_empty() {
+                    self.storage.flashtype = "ufs".to_string();
+                    self.storage.ufs = Some(info);
+                }
+            }
+        }
+        // nand
+        let resp = self.send_devctrl(cmd::GET_NAND_INFO, None);
+        if !resp.is_empty() {
+            if let Some(info) = parse_nand_info(&resp) {
+                if info.storage_type != 0 && self.storage.flashtype.is_empty() {
+                    self.storage.flashtype = "nand".to_string();
+                    self.storage.nand = Some(info);
+                }
+            }
+        }
+        // nor
+        let resp = self.send_devctrl(cmd::GET_NOR_INFO, None);
+        if !resp.is_empty() {
+            if let Some(info) = parse_nor_info(&resp) {
+                if info.storage_type != 0 && self.storage.flashtype.is_empty() {
+                    self.storage.flashtype = "nor".to_string();
+                    self.storage.nor = Some(info);
+                }
+            }
+        }
+        // packet length
+        let resp = self.send_devctrl(cmd::GET_PACKET_LENGTH, None);
+        if resp.len() >= 8 {
+            self.write_packet_length = u32::from_le_bytes([resp[0], resp[1], resp[2], resp[3]]) as usize;
+            self.read_packet_length = u32::from_le_bytes([resp[4], resp[5], resp[6], resp[7]]) as usize;
+            if self.write_packet_length == 0 {
+                self.write_packet_length = 0x100000;
+            }
+            if self.read_packet_length == 0 {
+                self.read_packet_length = 0x100000;
+            }
+        }
+        // chip id
+        let resp = self.send_devctrl(cmd::GET_CHIP_ID, None);
+        if resp.len() >= 2 {
+            self.chip_id = Some(u16::from_le_bytes([resp[0], resp[1]]));
+        }
+    }
+
+    /// get_storage equivalent: returns (storage_type, parttype) for a flashtype.
+    /// storage: emmc=1. parttype: user=8.
+    pub fn default_storage(&self) -> (u32, u32) {
+        (1, 8)
+    }
+
     /// Ack helper (no status read). Mirrors mtkclient's ack(rstatus=False).
     pub fn ack(&self, rstatus: bool) -> i32 {
         if rstatus {
@@ -442,6 +838,43 @@ pub fn parse_xflash_header(hdr: &[u8]) -> Option<(u32, u32, u32)> {
     let length = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     Some((magic, datatype, length))
 }
+
+
+/// Open a full xflash session: BROM handshake, upload stage1, sync, setup,
+/// upload stage2, reinit. Returns an XFlashSession ready for read/write.
+/// EXPERIMENTAL: requires a stage2 DA binary path.
+pub fn open_xflash_session(
+    target: &str,
+    da1_path: &str,
+    da2_path: &str,
+) -> Result<XFlashSession, String> {
+    // find device
+    let dev = crate::mtk_da::find_mtk_dev(target).map_err(|e| e.to_string())?;
+    let (iface, in_ep, out_ep) = crate::mtk::find_bulk(&dev).ok_or("no bulk endpoints")?;
+    let session = crate::mtk::brom_handshake(&dev, iface, in_ep, out_ep).map_err(|e| e.to_string())?;
+    // upload stage1
+    let da1_data = std::fs::read(da1_path).map_err(|e| format!("read da1: {e}"))?;
+    let (da1_addr, _) = crate::mtk_exploit::parse_preloader(&da1_data);
+    session.send_da(da1_addr, da1_data.len(), 0, &da1_data).map_err(|e| format!("send_da stage1: {e}"))?;
+    session.jump_da(da1_addr).map_err(|e| format!("jump_da stage1: {e}"))?;
+    // sync
+    let sync = session.read_exact(1, Duration::from_secs(5)).map_err(|e| format!("sync: {e}"))?;
+    if sync.first().copied() != Some(0xC0) {
+        return Err(format!("bad sync byte: {:?}", sync));
+    }
+    let mut xf = XFlashSession::new(session);
+    xf.sync();
+    xf.setup_env();
+    xf.setup_hw_init();
+    // upload stage2
+    let da2_data = std::fs::read(da2_path).map_err(|e| format!("read da2: {e}"))?;
+    if !xf.boot_to(0x40000000, &da2_data) {
+        return Err("boot_to stage2 failed".to_string());
+    }
+    xf.reinit();
+    Ok(xf)
+}
+
 
 #[cfg(test)]
 mod tests {

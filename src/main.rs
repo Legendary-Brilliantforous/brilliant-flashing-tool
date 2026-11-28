@@ -795,6 +795,71 @@ fn main() {
                 mtk::brom_mem_test(&sess)
             })()
         }
+        "mtk-xflash-probe" => {
+            if args.len() < 5 {
+                eprintln!("usage: flashpilot-bridge mtk-xflash-probe <target> <da1> <da2>");
+                eprintln!("  EXPERIMENTAL: full stage1->stage2 flow + storage detection.");
+                exit(2);
+            }
+            (|| -> crate::error::Result<String> {
+                let mut xf = mtk_xflash::open_xflash_session(&args[2], &args[3], &args[4])
+                    .map_err(|e| crate::error::BridgeError::Protocol(
+                        crate::error::ProtocolError::UnexpectedResponse(e)))?;
+                xf.reinit();
+                let ft = xf.storage.flashtype.clone();
+                let plen = (xf.read_packet_length, xf.write_packet_length);
+                let chip = xf.chip_id;
+                Ok(format!("xflash probe OK: flashtype={}, read_plen={}, write_plen={}, chip_id={:?}",
+                    ft, plen.0, plen.1, chip))
+            })()
+        }
+        "mtk-xflash-read" => {
+            if args.len() < 7 {
+                eprintln!("usage: flashpilot-bridge mtk-xflash-read <target> <da1> <da2> <offset> <length> <out>");
+                exit(2);
+            }
+            let offset = match mtk_da::parse_offset_arg(&args[5]) {
+                Ok(v) => v, Err(e) => { eprintln!("error: {e}"); exit(2); }
+            };
+            let length = match mtk_da::parse_offset_arg(&args[6]) {
+                Ok(v) => v, Err(e) => { eprintln!("error: {e}"); exit(2); }
+            };
+            (|| -> crate::error::Result<String> {
+                let xf = mtk_xflash::open_xflash_session(&args[2], &args[3], &args[4])
+                    .map_err(|e| crate::error::BridgeError::Protocol(
+                        crate::error::ProtocolError::UnexpectedResponse(e)))?;
+                let data = xf.readflash(offset, length)
+                    .map_err(|e| crate::error::BridgeError::Protocol(
+                        crate::error::ProtocolError::UnexpectedResponse(e)))?;
+                std::fs::write(&args[7], &data)
+                    .map_err(|e| crate::error::BridgeError::Io(format!("write {}: {e}", args[7])))?;
+                Ok(format!("xflash read {} bytes -> {}", data.len(), args[7]))
+            })()
+        }
+        "mtk-xflash-write" => {
+            if args.len() < 7 {
+                eprintln!("usage: flashpilot-bridge mtk-xflash-write <target> <da1> <da2> <offset> <file> --i-understand");
+                exit(2);
+            }
+            if !args.iter().any(|a| a == "--i-understand") {
+                eprintln!("refusing to xflash-write without --i-understand");
+                exit(2);
+            }
+            let offset = match mtk_da::parse_offset_arg(&args[5]) {
+                Ok(v) => v, Err(e) => { eprintln!("error: {e}"); exit(2); }
+            };
+            let data = std::fs::read(&args[6])
+                .map_err(|e| { eprintln!("read {}: {e}", args[6]); std::process::exit(2); }).unwrap();
+            (|| -> crate::error::Result<String> {
+                let xf = mtk_xflash::open_xflash_session(&args[2], &args[3], &args[4])
+                    .map_err(|e| crate::error::BridgeError::Protocol(
+                        crate::error::ProtocolError::UnexpectedResponse(e)))?;
+                xf.writeflash(offset, &data)
+                    .map_err(|e| crate::error::BridgeError::Protocol(
+                        crate::error::ProtocolError::UnexpectedResponse(e)))?;
+                Ok(format!("xflash write {} bytes @0x{:x}", data.len(), offset))
+            })()
+        }
         "mtk-reset" => {
             if args.len() < 3 {
                 eprintln!("usage: flashpilot-bridge mtk-reset <target>");
@@ -1754,6 +1819,9 @@ fn device_arg(cmd: &str, arg2: Option<&String>) -> Option<String> {
             | "mtk-brom-exploit"
             | "mtk-mem-probe"
             | "mtk-mem-test"
+            | "mtk-xflash-probe"
+            | "mtk-xflash-read"
+            | "mtk-xflash-write"
             | "mtk-reset"
             | "qcom-sahara"
             | "qcom-firehose"
