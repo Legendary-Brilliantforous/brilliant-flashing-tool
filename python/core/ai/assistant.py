@@ -19,6 +19,11 @@ It is command-aware: flow keys mentioned in a question are resolved against the
 real registry, so near-miss commands ("frp_adb") are corrected to the real key
 ("adb_frp") instead of being answered blindly.
 
+It is meta-aware: greetings, farewells, capability questions and off-topic turns
+are recognised directly (small talk) instead of falling through to an empty
+retrieval, so casual conversation and clearly-off-domain questions get a proper
+reply.
+
 Today it is deliberately text-based and read-only: it retrieves and answers
 from the corpus, citing sources. The roadmap (per the Advisor design) is for it
 to grow into the local assistant that eventually debugs problems, flashes and
@@ -54,6 +59,81 @@ _CONTEXT_TOKENS = (
     "usb",
     "fastboot",
     "lock",
+)
+
+# Small-talk / meta-intent detection. The local assistant answers from
+# FlashPilot's knowledge base; before retrieving we recognise greetings,
+# farewells, capability questions and off-topic turns so the conversation
+# flows instead of falling through to a bare "no answer".
+_GREETING_RE = re.compile(
+    r"^(?:hi+|hello+|hey+|heya+|hiya|yo|hola|bonjour|namaste|greetings|howdy|"
+    r"sup|hai|guten|moin|shalom|good (?:morning|afternoon|evening))\b[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_GREETING_PREFIX_RE = re.compile(
+    r"^(?:hi+|hello+|hey+|heya+|hiya|yo|hola|bonjour|namaste|greetings|howdy|"
+    r"sup|hai|guten|moin|shalom|good (?:morning|afternoon|evening))\b",
+    re.IGNORECASE,
+)
+_GREETING_TAILS = {
+    "there",
+    "flashpilot",
+    "fp",
+    "you",
+    "friend",
+    "buddy",
+    "mate",
+    "assistant",
+    "advisor",
+}
+_FAREWELL_RE = re.compile(
+    r"^(?:thanks|thank you|thank you so much|ty|bye+|goodbye|see you|later|"
+    r"got it|ok+|okay|cool|great)[\s!.,?]*$",
+    re.IGNORECASE,
+)
+_CAPABILITY_RE = re.compile(
+    r"\b(who are you|what can you do|what can i ask|what do you (?:know|do)|"
+    r"your (?:abilities|capabilities|features)|what are your (?:abilities|features)"
+    r"|help(?: me)?)\b",
+    re.IGNORECASE,
+)
+_FLASHPILOT_TOPIC_RE = re.compile(
+    r"flash|firmware|odin|pit|scatter|qualcomm|mediatek|mtk|brom|bootloader|"
+    r"android|adb|fastboot|frp|unlock|wipe|reset|battery|network|usb|reboot|"
+    r"baseband|modem|carrier|flashing|boot|remove|repair|flow",
+    re.IGNORECASE,
+)
+
+_GREETING_ANSWER = (
+    "Hey — I'm the FlashPilot Assistant. I answer from FlashPilot's knowledge "
+    "base on Android firmware flashing and repair: bootloaders, FRP and "
+    "screen-lock removal, firmware packages, backups and console diagnostics.\n\n"
+    "Ask me something like \"how do I remove FRP with ADB?\" or paste a console "
+    "error and I'll help you debug it."
+)
+
+_FAREWELL_ANSWER = (
+    "Bye — I'm the FlashPilot Assistant. Ask me about FlashPilot flashing, FRP "
+    "or lock removal anytime."
+)
+
+_CAPABILITY_ANSWER = (
+    "I can answer from FlashPilot's knowledge base about:\n"
+    "- Android firmware flashing (Odin, MediaTek BROM/DA, Qualcomm EDL, UNISOC "
+    "BSL, fastboot)\n"
+    "- FRP removal and screen-lock / MDM removal methods\n"
+    "- Bootloader modes, USB/ADB authorization and interface-claim problems\n"
+    "- Reading device identity and interpreting FlashPilot console output\n"
+    "- Firmware packages (AP/BL/CP/CSC, scatter, PIT, PAC)\n\n"
+    "I stay read-only: I never execute flows, and you press the buttons."
+)
+
+_OFF_TOPIC_ANSWER = (
+    "I'm the FlashPilot Assistant — I only answer questions about Android "
+    "firmware flashing and repair (bootloaders, FRP/screen-lock removal, "
+    "firmware packages, backups, console diagnostics).\n\n"
+    "I don't have knowledge about that. Ask me something FlashPilot-related, "
+    "or paste a device console error and I'll explain the likely cause and fix."
 )
 
 
@@ -191,6 +271,47 @@ class FlashPilotAssistant:
         return any(token in q for token in _CONTEXT_TOKENS)
 
     # ------------------------------------------------------------------
+    # Small talk / off-topic intent
+    # ------------------------------------------------------------------
+    def _is_greeting(self, question: str) -> bool:
+        """True for casual greetings (\"hi\", \"hey\", \"good morning\", …)."""
+        q = re.sub(r"^[\s!.,?]+|[\s!.,?]+$", "", (question or "").strip())
+        m = _GREETING_PREFIX_RE.match(q)
+        if not m:
+            return False
+        tail = q[m.end() :].strip().lower()
+        return tail == "" or tail in _GREETING_TAILS
+
+    def _is_farewell(self, question: str) -> bool:
+        """True for casual closers / acknowledgements (\"thanks\", \"bye\", …)."""
+        return bool(_FAREWELL_RE.fullmatch((question or "").strip()))
+
+    def _is_capability_question(self, question: str) -> bool:
+        """True for \"what can you do?\" / \"who are you?\" / \"help\" style turns."""
+        return bool(_CAPABILITY_RE.search((question or "").strip()))
+
+    def _is_off_topic(self, question: str, flow_tokens: list[str], error_hits: list) -> bool:
+        """Heuristic domain gate: is this question about FlashPilot at all?
+
+        Flow-key mentions and console-error hits always count as on-topic
+        (the user is clearly inside the domain); otherwise the question must
+        carry at least one FlashPilot domain keyword.
+        """
+        if flow_tokens or error_hits:
+            return False
+        return not _FLASHPILOT_TOPIC_RE.search(question or "")
+
+    def _small_talk(self, question: str, answer: str) -> AssistantAnswer:
+        """Build a small-talk / meta answer (greeting, farewell, capability, off-topic)."""
+        return AssistantAnswer(
+            question=question,
+            answer=answer,
+            sources=[],
+            confidence=0.0,
+            complete=True,
+        )
+
+    # ------------------------------------------------------------------
     # Answering
     # ------------------------------------------------------------------
     def ask(
@@ -215,7 +336,24 @@ class FlashPilotAssistant:
         command corrections.
         """
         question = (question or "").strip()
-        if not question or self.index is None:
+        if not question:
+            return AssistantAnswer(
+                question=question, answer="", sources=[], confidence=0.0, complete=False
+            )
+
+        if self._is_greeting(question):
+            return self._small_talk(question, _GREETING_ANSWER)
+        if self._is_farewell(question):
+            return self._small_talk(question, _FAREWELL_ANSWER)
+        if self._is_capability_question(question):
+            return self._small_talk(question, _CAPABILITY_ANSWER)
+
+        flow_tokens = self._flow_key_mentions(question)
+        error_hits = errors.match(log_tail, limit=6) if log_tail else []
+        if self._is_off_topic(question, flow_tokens, error_hits):
+            return self._small_talk(question, _OFF_TOPIC_ANSWER)
+
+        if self.index is None:
             return AssistantAnswer(
                 question=question, answer="", sources=[], confidence=0.0, complete=False
             )
@@ -226,8 +364,6 @@ class FlashPilotAssistant:
             if any(existing == chunk for existing, _score in hits):
                 continue
             hits.append((chunk, score))
-
-        error_hits = errors.match(log_tail, limit=6) if log_tail else []
         sections: list[str] = []
         if corrections:
             sections.extend(corrections)

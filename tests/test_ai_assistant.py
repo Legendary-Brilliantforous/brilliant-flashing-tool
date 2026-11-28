@@ -128,3 +128,48 @@ def test_assistant_flow_chunks_are_retrievable(tmp_path):
     assert answer.complete is True
     assert "src/flows.rs" in answer.answer
     assert any(s.startswith("src/") for s in answer.sources)
+
+
+def test_assistant_answers_greetings_from_small_talk():
+    adv = assistant.FlashPilotAssistant(index=None)
+    answer = adv.ask("hello")
+    assert answer.complete is True
+    assert "FlashPilot Assistant" in answer.answer
+    assert answer.sources == []
+
+
+def test_assistant_answers_farewells_from_small_talk():
+    adv = assistant.FlashPilotAssistant(index=None)
+    answer = adv.ask("thanks")
+    assert answer.complete is True
+    assert "FlashPilot Assistant" in answer.answer
+
+
+def test_assistant_answers_capability_questions():
+    adv = assistant.FlashPilotAssistant(index=None)
+    answer = adv.ask("what can you do?")
+    assert answer.complete is True
+    assert "flashing" in answer.answer.lower()
+    assert "read-only" in answer.answer.lower()
+
+
+def test_assistant_refuses_off_topic_questions():
+    adv = assistant.FlashPilotAssistant(index=None)
+    answer = adv.ask("who won the football world cup in 2022?")
+    assert answer.complete is True
+    assert "FlashPilot Assistant" in answer.answer
+    assert "flashing" in answer.answer.lower()
+
+
+def test_assistant_still_answers_real_flashpilot_questions(tmp_path):
+    ops = tmp_path / "operations"
+    ops.mkdir()
+    (ops / "frp" / "index.md").parent.mkdir(parents=True, exist_ok=True)
+    (ops / "frp" / "index.md").write_text(
+        "# FRP\n\nUse the ADB setup wizard path after authorization.\n", encoding="utf-8"
+    )
+    idx = retrieval.build_combined([str(tmp_path)], None)
+    adv = assistant.FlashPilotAssistant(index=idx)
+    answer = adv.ask("how do I remove FRP with ADB?")
+    assert answer.complete is True
+    assert "[operations/frp/index.md" in answer.answer
