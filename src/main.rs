@@ -351,44 +351,6 @@ fn main() {
                 mtk_da::mtk_da2_upload(&args[2], &args[3], &args[4])
             })()
         }
-        "mtk-xflash-read" => {
-            if args.len() < 7 {
-                eprintln!("usage: flashpilot-bridge mtk-xflash-read <target> <auto|da.bin|da_dir> <offset> <length> <out> --i-understand");
-                exit(2);
-            }
-            if !args.iter().any(|a| a == "--i-understand") {
-                eprintln!("refusing to xflash-read without --i-understand");
-                exit(2);
-            }
-            let offset = match mtk_da::parse_offset_arg(&args[4]) {
-                Ok(v) => v,
-                Err(e) => { eprintln!("error: {e}"); exit(2); }
-            };
-            let length = match mtk_da::parse_offset_arg(&args[5]) {
-                Ok(v) => v,
-                Err(e) => { eprintln!("error: {e}"); exit(2); }
-            };
-            (|| -> crate::error::Result<String> {
-                mtk_da::mtk_xflash_read(&args[2], &args[3], offset, length, &args[6])
-            })()
-        }
-        "mtk-xflash-write" => {
-            if args.len() < 7 {
-                eprintln!("usage: flashpilot-bridge mtk-xflash-write <target> <auto|da.bin|da_dir> <offset> <file> --i-understand");
-                exit(2);
-            }
-            if !args.iter().any(|a| a == "--i-understand") {
-                eprintln!("refusing to xflash-write without --i-understand");
-                exit(2);
-            }
-            let offset = match mtk_da::parse_offset_arg(&args[4]) {
-                Ok(v) => v,
-                Err(e) => { eprintln!("error: {e}"); exit(2); }
-            };
-            (|| -> crate::error::Result<String> {
-                mtk_da::mtk_xflash_write(&args[2], &args[3], offset, &args[5])
-            })()
-        }
         "mtk-flash-auto" => {
             if args.len() < 4 {
                 eprintln!("usage: flashpilot-bridge mtk-flash-auto <target> <folder> [--scatter <path>] [--da <auto|da.bin|da_dir>] [--include-boot-regions] [--format-all] [--erase-userdata] [--dry-run] [--backup-before-flash <dir>] [--resume] [--checkpoint <path>]");
@@ -1777,8 +1739,6 @@ fn device_arg(cmd: &str, arg2: Option<&String>) -> Option<String> {
             | "mtk-raw-read"
             | "mtk-raw-write"
             | "mtk-da2-upload"
-            | "mtk-xflash-read"
-            | "mtk-xflash-write"
             | "mtk-flash-auto"
             | "mtk-screen-lock"
             | "mtk-adb-enable"
