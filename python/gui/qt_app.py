@@ -11345,6 +11345,10 @@ class FlashPilotWindow(
             self.orb.set_connected(True)
             self.scene.set_connected(True)
             transports = row.get("transports", []) or ["USB"]
+            # Prefer ADB when present: a device exposing both MTP and ADB
+            # should badge as ADB, not MTP (MTP is the fallback transport).
+            if "ADB" in (t.upper() for t in transports):
+                transports = ["ADB"] + [t for t in transports if t.upper() != "ADB"]
             self.scene.set_vendor(transports[0].upper(), C["ok"])
             self._set_conn_glow(C["ok"])
             self.conn_state.setText(row.get("label", key))
