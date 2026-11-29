@@ -10858,6 +10858,9 @@ class FlashPilotWindow(
         other_android = state.get("other_android", [])
         adb_devs = state.get("adb", [])
         mode = state["mode"]
+        # If ADB is available, never badge as plain MTP — promote to ADB.
+        if adb_devs and "MTP" in str(mode).upper() and "ADB" not in str(mode).upper():
+            mode = "ADB ENABLED (debug composite) - normal boot"
         self.badge.set_state(mode)
         self._last_spd_target = (
             f"{spd_devs[0]['bus']}:{spd_devs[0]['address']}" if spd_devs else None
