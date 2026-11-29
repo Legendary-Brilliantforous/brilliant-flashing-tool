@@ -1906,6 +1906,8 @@ class FlashPilotWindow(
         # Ctrl+Shift+A — the floating advisor, from anywhere.
         QShortcut(QKeySequence("Ctrl+Shift+A"), self).activated.connect(
             self._ai_toggle_panel)
+        QShortcut(QKeySequence("Ctrl+Shift+M"), self).activated.connect(
+            self._ai_toggle_recording)
 
     # ----------------------------- layout builders -------------------------
     def _build_ui(self):
@@ -12399,10 +12401,12 @@ class FlashPilotWindow(
             try:
                 emit(f"[step] Battery health on {serial}")
                 self._ui.status.emit("Battery health: running (Rust)...")
-                out = bridge._run(["battery_health", serial], timeout=180)
-                if out:
-                    for line in str(out).splitlines():
-                        emit(line)
+                # The flow itself lives in Rust (`flow-run battery_health`);
+                # it reads sysfs, runs the auto load test and prints the
+                # verdict. Streaming via _RustFlow keeps STOP working and
+                # surfaces progress while the 15 s load test runs.
+                flow = core._RustFlow("battery_health", "battery health + load test")
+                flow.run({"serial": serial, "device_key": device_key}, emit)
                 self._ui.status.emit("Battery health complete")
                 if flux:
                     jobs.finish_job(flux.job_id, "COMPLETED")
@@ -12410,6 +12414,14 @@ class FlashPilotWindow(
                 emit(f"[cancelled] battery health stopped by user ({e})")
                 if flux:
                     jobs.finish_job(flux.job_id, "CANCELLED", str(e), "CANCELLED")
+            except core.FlowCancelled as e:
+                emit(f"[cancelled] battery health stopped by user ({e})")
+                if flux:
+                    jobs.finish_job(flux.job_id, "CANCELLED", str(e), "CANCELLED")
+            except core.FlowFailed as e:
+                emit(f"[error] battery health: {e}")
+                if flux:
+                    jobs.finish_job(flux.job_id, "FAILED", str(e), "FLOW_ERROR")
             except Exception as e:  # noqa: BLE001
                 emit(f"[error] battery health: {e}")
                 if flux:
