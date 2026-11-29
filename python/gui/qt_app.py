@@ -10859,7 +10859,7 @@ class FlashPilotWindow(
         adb_devs = state.get("adb", [])
         mode = state["mode"]
         # If ADB is available, never badge as plain MTP — promote to ADB.
-        if getattr(self, "_last_has_adb", False) or adb_devs:
+        if adb_devs:
             if "ADB" not in str(mode).upper():
                 mode = "ADB ENABLED (debug composite) - normal boot"
         self.badge.set_state(mode)
@@ -11359,9 +11359,9 @@ class FlashPilotWindow(
                 adb_devs = getattr(self, "_last_adb_devs", None) or []
                 if serial and any(str(d.get("serial", "")).strip() == str(serial).strip() for d in adb_devs):
                     adb_live = True
-                # Fall back to the global ADB flag: if ADB was detected as
-                # available during the last scan, promote it over MTP.
-                if not adb_live and getattr(self, "_last_has_adb", False):
+                # Only promote if this device is the sole connected device
+                # with live ADB (avoid false positives on multi-device setups).
+                if not adb_live and adb_devs and len(adb_devs) == 1:
                     adb_live = True
             except Exception:
                 pass
@@ -11379,8 +11379,9 @@ class FlashPilotWindow(
             # device: it previously showed the whole-bus mode, so a
             # Qualcomm-normal setup kept reading MTP even after switching
             # to a phone in ADB mode.
-            # ADB wins over everything when it is actually live.
-            if getattr(self, "_last_has_adb", False):
+            # ADB wins over MTP only when ADB is actually live for this
+            # device (serial match or single-device with adb_devs).
+            if adb_live:
                 badge_mode = "ADB ENABLED (debug composite) - normal boot"
             else:
                 badge_mode = {
@@ -12340,34 +12341,14 @@ class FlashPilotWindow(
 
     # ----------------------------- battery repair --------------------------
     def _battery_report(self, device_key=None):
-        """ADB battery diagnostics with accurate health estimation: reads the
-        fuel-gauge sysfs (charge_full / charge_full_design -> health %), plus
-        dumpsys battery / batteryproperties and top consumers."""
+        """ADB battery diagnostics: runs the Rust `battery_health` flow which
+        reads the fuel-gauge sysfs, performs an auto load test (stress +
+        voltage sampling) and prints a verdict (Excellent/Good/Fair/Poor/
+        Critical) plus a replace/keep recommendation."""
         prep = self._adb_begin("Battery report", "battery_report", device_key)
         if prep[0] is None:
             return
         serial, device_key, flux = prep
-
-        def _sysfs(path):
-            try:
-                return bridge.adb_shell(f"cat {path}", timeout=8, serial=serial, rescue=False).strip()
-            except bridge.BridgeError:
-                return None
-            except Exception:  # noqa: BLE001
-                return None
-
-        def _health_desc(pct):
-            if pct is None:
-                return None
-            if pct >= 90:
-                return "Excellent"
-            if pct >= 80:
-                return "Good"
-            if pct >= 70:
-                return "Fair - degrading, may need replacement soon"
-            if pct >= 50:
-                return "Poor - significant capacity loss"
-            return "Critical - replace the battery"
 
         def work():
             if flux:
@@ -12382,211 +12363,21 @@ class FlashPilotWindow(
                 self._ui.line.emit(line)
 
             try:
-                emit(f"[step] Battery report on {serial}")
-                lines = ["=== Battery Report ==="]
-
-                # -- fuel gauge (accurate health) --
-                charge_full = _sysfs("/sys/class/power_supply/battery/charge_full")
-                charge_design = _sysfs(
-                    "/sys/class/power_supply/battery/charge_full_design"
-                )
-                lines.append("--- Fuel gauge (sysfs) ---")
-                health = None
-                cf_mah = None
-                cd_mah = None
-                try:
-                    if charge_full and charge_design:
-                        cf = int(charge_full)
-                        cd = int(charge_design)
-                        # Device units vary: charge_full is normally µAh but
-                        # some kernels report charge_full_design scaled (mAh,
-                        # x10µAh, etc.). Try plausible interpretations and pick
-                        # the one that yields a sane health % (30..120).
-                        best = None
-                        for cf_u in (cf, cf * 1000):
-                            for cd_u in (cd, cd * 10, cd * 100, cd * 1000, cd / 10):
-                                if cd_u <= 0:
-                                    continue
-                                pct = cf_u / cd_u * 100.0
-                                # A truthful health % requires the gauge to report
-                                # *less* than design capacity. When charge_full
-                                # equals (or exceeds) charge_full_design the
-                                # kernel is not exposing degradation (common on
-                                # many phones) — treat that as "not estimable"
-                                # rather than a fake 100%.
-                                if 30.0 <= pct < 100.0:
-                                    if best is None or pct > best:
-                                        best = pct
-                                        cf_mah = cf_u / 1000
-                                        cd_mah = cd_u / 1000
-                        if best is not None:
-                            health = best
-                            lines.append(
-                                f"   Battery health : {int(round(health))}%  "
-                                f"({_health_desc(health)})"
-                            )
-                            lines.append(
-                                f"   Full capacity  : {cf_mah:.0f} mAh  "
-                                f"(design {cd_mah:.0f} mAh)"
-                            )
-                        else:
-                            # Gauge reports full == design: no real degradation
-                            # data. Do not fabricate a percentage.
-                            lines.append(
-                                "   Battery health : not estimable  "
-                                "(fuel gauge reports full capacity == design "
-                                "capacity; the kernel is not exposing "
-                                "degradation on this device)"
-                            )
-                            lines.append(
-                                f"   Full capacity  : {cf / 1000:.0f} mAh  "
-                                f"(design {cd / 1000:.0f} mAh)"
-                            )
-                except ValueError:
-                    pass
-                # Current charge level as an exact percentage (distinct from
-                # the full-design-based health estimate). Falls back to the
-                # health ratio when the level sysfs is unreadable.
-                level_pct = None
-                cap_v = _sysfs("/sys/class/power_supply/battery/capacity")
-                if cap_v:
-                    try:
-                        level_pct = float(int(cap_v))
-                    except ValueError:
-                        level_pct = None
-                if level_pct is None and health is not None:
-                    level_pct = min(100.0, float(health))
-                if level_pct is not None:
-                    lines.append(
-                        f"   Battery level    : {int(round(min(100.0, max(0.0, level_pct))))}%"
-                    )
-                for key, path in (
-                    ("Current level", "/sys/class/power_supply/battery/capacity"),
-                    ("Current draw", "/sys/class/power_supply/battery/current_now"),
-                    ("Voltage", "/sys/class/power_supply/battery/voltage_now"),
-                    ("Temp (raw)", "/sys/class/power_supply/battery/temp"),
-                    ("Status", "/sys/class/power_supply/battery/status"),
-                    ("Technology", "/sys/class/power_supply/battery/technology"),
-                    ("Cycle count", "/sys/class/power_supply/battery/cycle_count"),
-                    ("Health (kernel)", "/sys/class/power_supply/battery/health"),
-                ):
-                    v = _sysfs(path)
-                    if v:
-                        try:
-                            if "Current draw" in key:
-                                v = f"{int(v)/1000:.0f} mA"
-                            elif "Voltage" in key:
-                                v = f"{int(v)/1000:.0f} mV"
-                            elif "Temp" in key:
-                                v = f"{int(v)/10:.1f} C"
-                        except ValueError:
-                            pass
-                        lines.append(f"   {key:15}: {v}")
-                if health is None:
-                    lines.append(
-                        "   (charge_full/design not readable - health estimate "
-                        "unavailable without fuel-gauge access)"
-                    )
-                lines.append("")
-
-                # -- dumpsys battery --
-                try:
-                    raw = bridge.adb_shell("dumpsys battery", timeout=15, serial=serial, rescue=False)
-                    lines.append("--- dumpsys battery ---")
-                    for line in raw.splitlines():
-                        s = line.strip()
-                        if ":" in s:
-                            k, _, v = s.partition(":")
-                            kk = k.strip()
-                            if kk in ("AC powered", "USB powered",
-                                      "Wireless powered", "status",
-                                      "health", "present", "level",
-                                      "scale", "voltage", "temperature",
-                                      "technology", "Charge counter",
-                                      "Max charging current",
-                                      "Max charging voltage"):
-                                if kk == "temperature":
-                                    try:
-                                        v = f"{int(v.strip())/10:.1f} C"
-                                    except ValueError:
-                                        pass
-                                elif kk == "health":
-                                    v = {
-                                        "1": "unknown", "2": "good",
-                                        "3": "overheat", "4": "dead",
-                                        "5": "over voltage",
-                                        "6": "unspecified failure",
-                                        "7": "cold",
-                                    }.get(v.strip(), v.strip())
-                                elif kk == "status":
-                                    v = {
-                                        "1": "unknown", "2": "charging",
-                                        "3": "discharging", "4": "not charging",
-                                        "5": "full",
-                                    }.get(v.strip(), v.strip())
-                                lines.append(f"   {kk}: {v.strip()}")
-                except bridge.BridgeError as e:
-                    lines.append(f"   (dumpsys battery failed: {e})")
-
-                # -- dumpsys batteryproperties --
-                try:
-                    raw = bridge.adb_shell(
-                        "dumpsys batteryproperties", timeout=15, serial=serial, rescue=False
-                    )
-                    lines.append("--- dumpsys batteryproperties ---")
-                    for line in raw.splitlines():
-                        s = line.strip()
-                        if s and ":" in s:
-                            k, _, v = s.partition(":")
-                            kk, vv = k.strip(), v.strip()
-                            if kk == "batteryHealth":
-                                vv = {
-                                    "1": "unknown", "2": "good",
-                                    "3": "overheat", "4": "dead",
-                                    "5": "over voltage",
-                                    "6": "unspecified failure", "7": "cold",
-                                }.get(vv, vv)
-                            elif kk == "batteryStatus":
-                                vv = {
-                                    "1": "unknown", "2": "charging",
-                                    "3": "discharging", "4": "not charging",
-                                    "5": "full",
-                                }.get(vv, vv)
-                            lines.append(f"   {kk}: {vv}")
-                except bridge.BridgeError as e:
-                    lines.append(f"   (batteryproperties failed: {e})")
-
-                # -- top consumers --
-                try:
-                    raw = bridge.adb_shell(
-                        "dumpsys batterystats | grep -A2 'Estimated power use\\|Power use by\\|Uid u0a'",
-                        timeout=30, serial=serial, rescue=False
-                    )
-                    if raw.strip():
-                        lines.append("--- top consumers ---")
-                        for line in raw.splitlines()[:30]:
-                            lines.append(f"   {line}")
-                except bridge.BridgeError:
-                    pass
-                lines.append("")
-                lines.append("Health below 80% means noticeable runtime loss; below 60%")
-                lines.append("the battery should be replaced.")
-                lines.append(
-                    "Health is estimated from the fuel gauge (charge_full vs "
-                    "charge_full_design). When the gauge reports full == design "
-                    "(no degradation exposed) or the sysfs are unreadable, the "
-                    "report cannot estimate a truthful health percentage — "
-                    "cycle count and runtime are then the only indicators."
-                )
-                emit("\n".join(lines))
+                emit(f"[step] Battery health on {serial}")
+                self._ui.status.emit("Battery health: running (Rust)...")
+                out = bridge._run(["battery_health", serial], timeout=180)
+                if out:
+                    for line in str(out).splitlines():
+                        emit(line)
+                self._ui.status.emit("Battery health complete")
                 if flux:
                     jobs.finish_job(flux.job_id, "COMPLETED")
             except bridge.BridgeCancelled as e:
-                emit(f"[cancelled] battery report stopped by user ({e})")
+                emit(f"[cancelled] battery health stopped by user ({e})")
                 if flux:
                     jobs.finish_job(flux.job_id, "CANCELLED", str(e), "CANCELLED")
             except Exception as e:  # noqa: BLE001
-                emit(f"[error] battery report: {e}")
+                emit(f"[error] battery health: {e}")
                 if flux:
                     state, code = jobs.classify_failure(e, device_key)
                     jobs.finish_job(flux.job_id, state, str(e), code)
