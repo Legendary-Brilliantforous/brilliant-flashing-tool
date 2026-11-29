@@ -8816,22 +8816,28 @@ class FlashPilotWindow(
                     f" stop:0 {C['card']}, stop:1 {C['inset']});"
                     f" border: 1px solid {C['border_hi']}; border-radius: 12px; }}"
                 )
-                # Re-style the close/page buttons.
-                for btn in self._ai_panel.findChildren(QPushButton):
-                    pass
-                # Update close button color.
+                # Re-style the close/page/minimize buttons.
                 for child in self._ai_panel.findChildren(QPushButton):
                     if child.text() == "✕":
                         child.setStyleSheet(
-                            f"QPushButton {{ background:transparent; border:none;"
-                            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
-                            f"QPushButton:hover {{ color:{C['err']}; }}"
+                            f"QPushButton {{ background:{C['inset']}; border:1px solid {C['border']};"
+                            f" border-radius:4px; color:{C['text']}; font-size:14px; font-weight:700; }}"
+                            f"QPushButton:hover {{ background:{C['err_dim']}; border-color:{C['err']};"
+                            f" color:{C['err_hi']}; }}"
                         )
                     elif child.text() == "⤢":
                         child.setStyleSheet(
-                            f"QPushButton {{ background:transparent; border:none;"
-                            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
-                            f"QPushButton:hover {{ color:{C['accent']}; }}"
+                            f"QPushButton {{ background:{C['inset']}; border:1px solid {C['border']};"
+                            f" border-radius:4px; color:{C['text']}; font-size:14px; font-weight:700; }}"
+                            f"QPushButton:hover {{ background:{C['card_hover']}; border-color:{C['border_hi']};"
+                            f" color:{C['accent']}; }}"
+                        )
+                    elif child.text() == "—":
+                        child.setStyleSheet(
+                            f"QPushButton {{ background:{C['inset']}; border:1px solid {C['border']};"
+                            f" border-radius:4px; color:{C['text']}; font-size:14px; font-weight:700; }}"
+                            f"QPushButton:hover {{ background:{C['card_hover']}; border-color:{C['border_hi']};"
+                            f" color:{C['accent']}; }}"
                         )
             except Exception:
                 pass

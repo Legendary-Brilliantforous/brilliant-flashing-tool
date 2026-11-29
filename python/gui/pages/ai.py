@@ -363,6 +363,25 @@ class AiPageMixin:
     # ------------------------------------------------------------------
     # Floating panel (same transcript, compact surface)
     # ------------------------------------------------------------------
+    def _ai_panel_toggle_minimize(self):
+        """Collapse/expand the floating advisor to just its header."""
+        panel = getattr(self, "_ai_panel", None)
+        if panel is None:
+            return
+        collapsed = getattr(panel, "_collapsed", False)
+        # Hide/show all children except the header
+        for child in panel.findChildren(QWidget):
+            if child is not panel and not isinstance(child, _AiPanelHeader):
+                child.setVisible(collapsed)
+        panel._collapsed = not collapsed
+        # Resize panel
+        if collapsed:
+            panel.setMinimumHeight(0)
+            panel.setMaximumHeight(16777215)
+        else:
+            panel.setMinimumHeight(36)
+            panel.setMaximumHeight(36)
+
     def _ai_toggle_panel(self):
         """Show/hide the floating advisor; builds it on first use."""
         panel = getattr(self, "_ai_panel", None)
@@ -398,8 +417,9 @@ class AiPageMixin:
         lay.setSpacing(6)
 
         header = _AiPanelHeader(panel)
+        header.setFixedHeight(28)
         head = QHBoxLayout(header)
-        head.setContentsMargins(2, 0, 0, 0)
+        head.setContentsMargins(4, 2, 4, 2)
         head.setSpacing(6)
         title = QLabel(self.tr("ADVISOR (BETA)"))
         title.setStyleSheet(
@@ -410,22 +430,38 @@ class AiPageMixin:
         head.addStretch(1)
         page_btn = QPushButton("⤢")
         page_btn.setToolTip(self.tr("Open the full advisor page"))
-        page_btn.setFixedSize(20, 20)
+        page_btn.setFixedSize(24, 24)
         page_btn.setStyleSheet(
-            f"QPushButton {{ background:transparent; border:none;"
-            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
-            f"QPushButton:hover {{ color:{C['accent']}; }}"
+            f"QPushButton {{ background:{C['inset']}; border:1px solid {C['border']};"
+            f" border-radius:4px; color:{C['text']}; font-size:14px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{C['card_hover']}; border-color:{C['border_hi']};"
+            f" color:{C['accent']}; }}"
         )
         page_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         page_btn.clicked.connect(self._ai_panel_open_page)
         head.addWidget(page_btn)
+
+        minimize_btn = QPushButton("—")
+        minimize_btn.setToolTip(self.tr("Minimize"))
+        minimize_btn.setFixedSize(24, 24)
+        minimize_btn.setStyleSheet(
+            f"QPushButton {{ background:{C['inset']}; border:1px solid {C['border']};"
+            f" border-radius:4px; color:{C['text']}; font-size:14px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{C['card_hover']}; border-color:{C['border_hi']};"
+            f" color:{C['accent']}; }}"
+        )
+        minimize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        minimize_btn.clicked.connect(self._ai_panel_toggle_minimize)
+        head.addWidget(minimize_btn)
+
         close_btn = QPushButton("✕")
         close_btn.setToolTip(self.tr("Close"))
-        close_btn.setFixedSize(20, 20)
+        close_btn.setFixedSize(24, 24)
         close_btn.setStyleSheet(
-            f"QPushButton {{ background:transparent; border:none;"
-            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
-            f"QPushButton:hover {{ color:{C['err']}; }}"
+            f"QPushButton {{ background:{C['inset']}; border:1px solid {C['border']};"
+            f" border-radius:4px; color:{C['text']}; font-size:14px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{C['err_dim']}; border-color:{C['err']};"
+            f" color:{C['err_hi']}; }}"
         )
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self._ai_toggle_panel)
