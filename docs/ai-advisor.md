@@ -10,6 +10,9 @@ external model and must be verified before you act.
   and FlashPilot's own operation notes.
 - Discuss flashing and FRP/lock-removal methods that actually exist in
   FlashPilot (it is grounded in the live flow registry).
+- **Teach** concepts, workflows and best practices: when asked "how does X
+  work", "explain", "teach me" or "what is", it gives a thorough,
+  educational answer adapted to the question — not just a one-line fix.
 - Run as a dedicated **Advisor** page or a floating panel (`Ctrl+Shift+A`).
 
 ## What it cannot do
