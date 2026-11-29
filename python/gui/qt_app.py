@@ -10859,8 +10859,9 @@ class FlashPilotWindow(
         adb_devs = state.get("adb", [])
         mode = state["mode"]
         # If ADB is available, never badge as plain MTP — promote to ADB.
-        if adb_devs and "MTP" in str(mode).upper() and "ADB" not in str(mode).upper():
-            mode = "ADB ENABLED (debug composite) - normal boot"
+        if getattr(self, "_last_has_adb", False) or adb_devs:
+            if "ADB" not in str(mode).upper():
+                mode = "ADB ENABLED (debug composite) - normal boot"
         self.badge.set_state(mode)
         self._last_spd_target = (
             f"{spd_devs[0]['bus']}:{spd_devs[0]['address']}" if spd_devs else None
@@ -11378,18 +11379,22 @@ class FlashPilotWindow(
             # device: it previously showed the whole-bus mode, so a
             # Qualcomm-normal setup kept reading MTP even after switching
             # to a phone in ADB mode.
-            badge_mode = {
-                "ADB": "ADB ENABLED (debug composite) - normal boot",
-                "FASTBOOT": "FASTBOOT MODE (bootloader unlocked / fastboot)",
-                "Download mode": "DOWNLOAD MODE (Samsung Odin / Download)",
-                "Samsung BROM": "SAMSUNG BROM",
-                "MTK BROM": "MTK BROM (bootrom)",
-                "MTK": "MTK (download agent)",
-                "EDL": "EDL MODE (Qualcomm Emergency Download)",
-                "SPD": "SPD DOWNLOAD (Unisoc download mode)",
-                "MTP": "MTP (media transfer)",
-                "USB": "USB DEVICE (vendor-specific / diag)",
-            }.get(transports[0], transports[0])
+            # ADB wins over everything when it is actually live.
+            if getattr(self, "_last_has_adb", False):
+                badge_mode = "ADB ENABLED (debug composite) - normal boot"
+            else:
+                badge_mode = {
+                    "ADB": "ADB ENABLED (debug composite) - normal boot",
+                    "FASTBOOT": "FASTBOOT MODE (bootloader unlocked / fastboot)",
+                    "Download mode": "DOWNLOAD MODE (Samsung Odin / Download)",
+                    "Samsung BROM": "SAMSUNG BROM",
+                    "MTK BROM": "MTK BROM (bootrom)",
+                    "MTK": "MTK (download agent)",
+                    "EDL": "EDL MODE (Qualcomm Emergency Download)",
+                    "SPD": "SPD DOWNLOAD (Unisoc download mode)",
+                    "MTP": "MTP (media transfer)",
+                    "USB": "USB DEVICE (vendor-specific / diag)",
+                }.get(transports[0], transports[0])
             try:
                 self.badge.set_state(badge_mode)
             except Exception:
