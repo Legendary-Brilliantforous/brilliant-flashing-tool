@@ -894,7 +894,8 @@ class AiPageMixin:
             if getattr(self, "_ai_panel_status", None) is not None:
                 self._ai_panel_status.setText(self.tr("Recording…"))
 
-            self._ai_recorder.recorderStateChanged.connect(self._ai_on_recorder_state)
+            # recorderStateChanged signal is unreliable in this PyQt6 build;
+            # transcription is triggered from _ai_stop_recording via QTimer.
             self._ai_recorder.errorOccurred.connect(self._ai_on_recorder_error)
             self._ai_recorder.record()
         except Exception as exc:  # noqa: BLE001
@@ -905,6 +906,7 @@ class AiPageMixin:
         recorder = getattr(self, "_ai_recorder", None)
         if recorder is None:
             return
+        path = getattr(self, "_ai_recording_path", None)
         try:
             recorder.stop()
         except Exception:
@@ -915,12 +917,10 @@ class AiPageMixin:
             if btn is not None:
                 btn.setText("🎤")
                 btn.setStyleSheet(_btn_ghost())
-
-    def _ai_on_recorder_state(self, state):
-        if state == QMediaRecorder.RecorderState.StoppedState:
-            path = getattr(self, "_ai_recording_path", None)
-            if path and os.path.exists(path):
-                self._ai_transcribe(path)
+        # Transcribe after a short delay to let the file finalize.
+        if path:
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(500, lambda p=path: self._ai_transcribe(p))
 
     def _ai_on_recorder_error(self, error, error_string):
         self.show_toast(self.tr("Recording error"), error_string, "error")
