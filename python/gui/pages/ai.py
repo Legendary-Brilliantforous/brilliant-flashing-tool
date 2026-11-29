@@ -11,10 +11,11 @@ the transcript is persisted by :mod:`python.core.ai.history`.
 from __future__ import annotations
 
 import os
+import tempfile
 import threading
 from html import escape
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QTextCursor
 from PyQt6.QtWidgets import (
     QComboBox,
@@ -29,6 +30,9 @@ from PyQt6.QtWidgets import (
     QTextBrowser,
     QVBoxLayout,
     QWidget,
+)
+from PyQt6.QtMultimedia import (
+    QAudioInput, QMediaCaptureSession, QMediaRecorder, QMediaFormat,
 )
 
 from ..theme import C, _btn_ghost, _btn_primary, _card_qss
@@ -313,6 +317,13 @@ class AiPageMixin:
         )
         attach_btn.clicked.connect(self._ai_attach)
         buttons.addWidget(attach_btn)
+
+        self._ai_mic_btn = QPushButton(self.tr("🎤"))
+        self._ai_mic_btn.setStyleSheet(_btn_ghost())
+        self._ai_mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ai_mic_btn.setToolTip(self.tr("Record voice (Ctrl+Shift+M)"))
+        self._ai_mic_btn.clicked.connect(self._ai_toggle_recording)
+        buttons.addWidget(self._ai_mic_btn)
         ask_btn = QPushButton(self.tr("Ask Assistant"))
         ask_btn.setStyleSheet(_btn_ghost())
         ask_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -507,6 +518,13 @@ class AiPageMixin:
         self._ai_panel_stop_btn.setEnabled(False)
         self._ai_panel_stop_btn.clicked.connect(self._ai_stop)
         row.addWidget(self._ai_panel_stop_btn)
+
+        self._ai_panel_mic_btn = QPushButton(self.tr("🎤"))
+        self._ai_panel_mic_btn.setStyleSheet(_btn_ghost())
+        self._ai_panel_mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ai_panel_mic_btn.setToolTip(self.tr("Record voice"))
+        self._ai_panel_mic_btn.clicked.connect(self._ai_toggle_recording)
+        row.addWidget(self._ai_panel_mic_btn)
         row.addStretch(1)
         grip = QSizeGrip(panel)
         grip.setFixedSize(14, 14)
@@ -827,6 +845,128 @@ class AiPageMixin:
         existing = self._ai_input.toPlainText()
         suffix = f"\n\n--- attached: {name} ---\n{content}\n--- end ---\n"
         self._ai_input.setPlainText((existing + suffix).strip())
+        self._ai_input.setFocus()
+
+    # ------------------------------------------------------------------
+    # Voice recording (ChatGPT-style mic button)
+    # ------------------------------------------------------------------
+    def _ai_toggle_recording(self):
+        """Start or stop voice recording. On stop, transcribe and fill input."""
+        recorder = getattr(self, "_ai_recorder", None)
+        if recorder is not None and recorder.recorderState() == QMediaRecorder.RecorderState.RecordingState:
+            self._ai_stop_recording()
+        else:
+            self._ai_start_recording()
+
+    def _ai_start_recording(self):
+        """Start recording audio from the default microphone."""
+        try:
+            self._ai_audio_input = QAudioInput()
+            self._ai_capture_session = QMediaCaptureSession()
+            self._ai_capture_session.setAudioInput(self._ai_audio_input)
+
+            self._ai_recorder = QMediaRecorder()
+            self._ai_capture_session.setRecorder(self._ai_recorder)
+
+            # Configure WAV format.
+            fmt = QMediaFormat()
+            fmt.setFileFormat(QMediaFormat.FileFormat.Wave)
+            fmt.setAudioCodec(QMediaFormat.AudioCodec.Wave)
+            self._ai_recorder.setMediaFormat(fmt)
+            self._ai_recorder.setAudioSampleRate(16000)
+            self._ai_recorder.setAudioChannelCount(1)
+
+            # Temp file for recording.
+            fd, path = tempfile.mkstemp(suffix=".wav")
+            os.close(fd)
+            os.remove(path)  # recorder will create it
+            self._ai_recording_path = path
+            self._ai_recorder.setOutputLocation(QUrl.fromLocalFile(path))
+
+            # Update UI.
+            for btn in (getattr(self, "_ai_mic_btn", None),
+                        getattr(self, "_ai_panel_mic_btn", None)):
+                if btn is not None:
+                    btn.setText("⏹")
+                    btn.setStyleSheet(_btn_primary())
+            if getattr(self, "_ai_status", None) is not None:
+                self._ai_status.setText(self.tr("Recording… speak now"))
+            if getattr(self, "_ai_panel_status", None) is not None:
+                self._ai_panel_status.setText(self.tr("Recording…"))
+
+            self._ai_recorder.recorderStateChanged.connect(self._ai_on_recorder_state)
+            self._ai_recorder.errorOccurred.connect(self._ai_on_recorder_error)
+            self._ai_recorder.record()
+        except Exception as exc:  # noqa: BLE001
+            self.show_toast(self.tr("Recording failed"), str(exc), "error")
+
+    def _ai_stop_recording(self):
+        """Stop recording and transcribe the result."""
+        recorder = getattr(self, "_ai_recorder", None)
+        if recorder is None:
+            return
+        try:
+            recorder.stop()
+        except Exception:
+            pass
+        # UI reset.
+        for btn in (getattr(self, "_ai_mic_btn", None),
+                    getattr(self, "_ai_panel_mic_btn", None)):
+            if btn is not None:
+                btn.setText("🎤")
+                btn.setStyleSheet(_btn_ghost())
+
+    def _ai_on_recorder_state(self, state):
+        if state == QMediaRecorder.RecorderState.StoppedState:
+            path = getattr(self, "_ai_recording_path", None)
+            if path and os.path.exists(path):
+                self._ai_transcribe(path)
+
+    def _ai_on_recorder_error(self, error, error_string):
+        self.show_toast(self.tr("Recording error"), error_string, "error")
+        for btn in (getattr(self, "_ai_mic_btn", None),
+                    getattr(self, "_ai_panel_mic_btn", None)):
+            if btn is not None:
+                btn.setText("🎤")
+                btn.setStyleSheet(_btn_ghost())
+
+    def _ai_transcribe(self, audio_path):
+        """Transcribe the recorded audio and fill the input field."""
+        cfg = self._ai_config()
+        if getattr(self, "_ai_status", None) is not None:
+            self._ai_status.setText(self.tr("Transcribing…"))
+        if getattr(self, "_ai_panel_status", None) is not None:
+            self._ai_panel_status.setText(self.tr("Transcribing…"))
+
+        def work():
+            try:
+                text = ai_provider.transcribe(cfg, audio_path)
+                # Append to input field.
+                self._ui.ui.emit(lambda t=text: self._ai_append_transcription(t))
+            except Exception as exc:  # noqa: BLE001
+                self._ui.ui.emit(
+                    lambda e=exc: self.show_toast(
+                        self.tr("Transcription failed"), str(e), "error"
+                    )
+                )
+            finally:
+                try:
+                    os.remove(audio_path)
+                except OSError:
+                    pass
+                if getattr(self, "_ai_status", None) is not None:
+                    self._ui.ui.emit(
+                        lambda: self._ai_status.setText(self.tr("Ready"))
+                    )
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _ai_append_transcription(self, text):
+        existing = self._ai_input.toPlainText().strip()
+        if existing:
+            self._ai_input.setPlainText(existing + " " + text)
+        else:
+            self._ai_input.setPlainText(text)
         self._ai_input.setFocus()
 
     def _ai_stop(self):

@@ -355,6 +355,83 @@ def _iter_response(kind: str, resp, cancel, usage_out: dict | None):
                 usage_out["out"] = usage["out"]
 
 
+def transcribe(
+    config: ProviderConfig,
+    audio_path: str,
+    language: str = "",
+) -> str:
+    """Transcribe an audio file using the OpenAI-compatible Whisper endpoint.
+
+    Sends the file as multipart/form-data to ``/audio/transcriptions``.
+    Returns the transcribed text, or raises ``ProviderError`` on failure.
+    """
+    import mimetypes
+    import os
+
+    url = config.base_url.rstrip("/") + "/audio/transcriptions"
+    boundary = "----FlashPilotBoundary" + str(int(time.time() * 1000))
+    CRLF = b"\r\n"
+
+    mime = mimetypes.guess_type(audio_path)[0] or "audio/wav"
+    filename = os.path.basename(audio_path)
+    with open(audio_path, "rb") as f:
+        file_data = f.read()
+
+    parts = []
+    # File part
+    parts.append(
+        ("--" + boundary + "\r\n").encode("ascii")
+        + ('Content-Disposition: form-data; name="file"; filename="%s"\r\n' % filename).encode("utf-8")
+        + ("Content-Type: %s\r\n\r\n" % mime).encode("ascii")
+        + file_data
+        + CRLF
+    )
+    # Model part
+    parts.append(
+        ("--" + boundary + "\r\n").encode("ascii")
+        + b'Content-Disposition: form-data; name="model"\r\n\r\n'
+        + b"whisper-1\r\n"
+    )
+    if language:
+        parts.append(
+            ("--" + boundary + "\r\n").encode("ascii")
+            + b'Content-Disposition: form-data; name="language"\r\n\r\n'
+            + language.encode("utf-8")
+            + CRLF
+        )
+    parts.append(("--" + boundary + "--\r\n").encode("ascii"))
+    body = b"".join(parts)
+
+    headers = {"Content-Type": "multipart/form-data; boundary=" + boundary}
+    if config.api_key:
+        headers["Authorization"] = "Bearer " + config.api_key
+
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=config.timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        snippet = ""
+        try:
+            snippet = exc.read().decode("utf-8", "replace")[:400]
+        except Exception:  # noqa: BLE001
+            pass
+        raise ProviderError(
+            "%d from transcription: %s" % (exc.code, snippet), status=exc.code
+        ) from None
+    except urllib.error.URLError as exc:
+        raise ProviderError("network error: %s" % exc.reason) from None
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ProviderError("malformed transcription response: %s" % exc) from None
+    text = payload.get("text", "")
+    if not text:
+        raise ProviderError("empty transcription result")
+    return text.strip()
+
+
 def complete(
     config: ProviderConfig,
     messages: list[dict],
