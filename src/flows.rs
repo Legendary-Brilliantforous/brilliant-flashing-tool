@@ -3239,11 +3239,66 @@ pub fn flow_adb_info(serial_want: &str, out: &mut Vec<String>) -> Result<()> {
     Ok(())
 }
 
-/// `battery_health` — ADB battery diagnostics with accurate health
-/// estimation: reads the fuel-gauge sysfs (charge_full / charge_full_design ->
-/// health %), then runs a load test (stress + voltage sampling) to measure
-/// internal resistance, and prints a verdict (Excellent/Good/Fair/Poor/
-/// Critical) plus a replace/keep recommendation.
+/// `voltage_now` is microvolts on Android; tolerate mV/µV variants.
+fn battery_volts(raw: f64) -> Option<f64> {
+    let v = if raw.abs() > 100_000.0 { raw / 1_000_000.0 } else { raw / 1_000.0 };
+    (1.5..=6.0).contains(&v).then_some(v)
+}
+
+/// `current_now` is microamps on Android; return magnitude in mA.
+fn battery_milliamps(raw: f64) -> f64 {
+    // `current_now` is microamps on Android, but a few kernels already report
+    // milliamps. 10 A is beyond any phone battery, so anything above that is
+    // certainly microamps - 64 mA arrives as 64_000 and must not be read as
+    // 64 A.
+    if raw.abs() > 10_000.0 {
+        raw.abs() / 1000.0
+    } else {
+        raw.abs()
+    }
+}
+
+/// `charge_full*` is microamp-hours on Android; return mAh.
+fn battery_milliamp_hours(raw: f64) -> f64 {
+    // `charge_full*` is microamp-hours on Android (mAh values stay under
+    // ~20_000 even on power banks); above that it must be microamp-hours.
+    if raw.abs() > 20_000.0 {
+        raw / 1000.0
+    } else {
+        raw
+    }
+}
+
+fn battery_median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Some(v[v.len() / 2])
+}
+
+fn battery_tier(health: Option<f64>) -> &'static str {
+    match health {
+        Some(h) if h >= 90.0 => "Excellent - battery is healthy",
+        Some(h) if h >= 80.0 => "Good - normal capacity for its age",
+        Some(h) if h >= 70.0 => "Fair - degrading, monitor runtime",
+        Some(h) if h >= 50.0 => "Poor - significant capacity loss, plan a replacement",
+        Some(_) => "Critical - replace the battery",
+        None => "not estimable from the fuel gauge",
+    }
+}
+
+/// `battery_health` — ADB battery diagnostics: reads the fuel-gauge sysfs,
+/// runs an automatic load test (CPU stress + voltage sampling) and prints a
+/// truthful verdict (Excellent/Good/Fair/Poor/Critical incl. replace advice).
+///
+/// Two independent evidences:
+///   * capacity  — `charge_full` vs `charge_full_design` (health %). A gauge
+///     that reports full == design is not exposing degradation, so the
+///     health is reported as "not estimable" rather than a fake 100%.
+///   * behaviour — voltage sag and internal resistance measured under load.
+///     That needs the phone unplugged: while charging, the charger holds the
+///     rail up and the sag reads ~0, which would look like a new battery.
 pub fn flow_battery_health(serial_want: &str, out: &mut Vec<String>) -> Result<()> {
     let serial = wait_authorized_adb(serial_want, Duration::from_secs(30), out)
         .ok_or_else(|| {
@@ -3252,200 +3307,405 @@ pub fn flow_battery_health(serial_want: &str, out: &mut Vec<String>) -> Result<(
                 actual: "no adb device".to_string(),
             })
         })?;
+
+    const GAUGE: &str = "/sys/class/power_supply/battery";
+    const NODES: &[&str] = &[
+        "voltage_now",
+        "current_now",
+        "temp",
+        "capacity",
+        "status",
+        "health",
+        "cycle_count",
+        "charge_full",
+        "charge_full_design",
+        "charge_counter",
+        "technology",
+        "present",
+        "online",
+    ];
+
+    /// One round-trip per sample: every node we need as `name=value` lines.
+    fn snapshot(serial: &str) -> Vec<(String, String)> {
+        let mut cmd = String::from("for n in");
+        for n in NODES {
+            cmd.push(' ');
+            cmd.push_str(n);
+        }
+        cmd.push_str("; do printf '%s=%s\\n' \"$n\" \"$(cat ");
+        cmd.push_str(GAUGE);
+        cmd.push_str("/$n 2>/dev/null)\"; done");
+        match adb_shell_text(serial, 8_000, &cmd) {
+            Ok(text) => text
+                .lines()
+                .filter_map(|l| {
+                    let (k, v) = l.split_once('=')?;
+                    Some((k.trim().to_string(), v.trim().to_string()))
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn field<'a>(snap: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        snap.iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .filter(|v| !v.is_empty() && *v != "N/A")
+    }
+
+    fn num(snap: &[(String, String)], key: &str) -> Option<f64> {
+        field(snap, key).and_then(|v| v.trim().parse::<f64>().ok())
+    }
+
     out.push("BATTERY HEALTH (over ADB)".to_string());
     out.push(String::new());
 
-    // Helper to read a sysfs node.
-    let sysfs = |path: &str| -> Option<String> {
-        adb_shell_text(&serial, 8_000, &format!("cat {path}"))
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
+    // -- snapshot ---------------------------------------------------------
+    let snap = snapshot(&serial);
+    if snap.is_empty() {
+        out.push(format!(
+            "[error] no fuel-gauge data: {GAUGE} is not readable on this device"
+        ));
+        return Ok(());
+    }
+
+    out.push("--- Fuel gauge ---".to_string());
+    let health = match (
+        num(&snap, "charge_full").map(battery_milliamp_hours),
+        num(&snap, "charge_full_design").map(battery_milliamp_hours),
+    ) {
+        (Some(full), Some(design)) if design > 0.0 => {
+            out.push(format!(
+                "   Full charge capacity : {full:.0} mAh  (design {design:.0} mAh)"
+            ));
+            let pct = full / design * 100.0;
+            // Only a ratio strictly below 100% is evidence of degradation; a
+            // gauge reporting full == design is not exposing it at all.
+            if pct < 99.5 && pct > 30.0 {
+                Some(pct)
+            } else {
+                out.push(
+                    "   Capacity health      : not estimable (gauge reports full capacity == \
+                     design; the kernel is not exposing wear - relying on field behaviour instead)"
+                        .to_string(),
+                );
+                None
+            }
+        }
+        _ => {
+            out.push(
+                "   Capacity health      : not estimable (charge_full/charge_full_design \
+                 unreadable)"
+                    .to_string(),
+            );
+            None
+        }
     };
 
-    // -- fuel gauge (accurate health) --
-    let charge_full = sysfs("/sys/class/power_supply/battery/charge_full");
-    let charge_design = sysfs("/sys/class/power_supply/battery/charge_full_design");
-    out.push("--- Fuel gauge (sysfs) ---".to_string());
-    let mut health: Option<f64> = None;
-    let mut cf_mah: Option<f64> = None;
-    let mut cd_mah: Option<f64> = None;
-    if let (Some(cf_s), Some(cd_s)) = (charge_full.as_ref(), charge_design.as_ref()) {
-        if let (Ok(cf), Ok(cd)) = (cf_s.parse::<i64>(), cd_s.parse::<i64>()) {
-            // Try plausible unit interpretations; only accept ratios strictly
-            // below 100% (a gauge reporting full == design is not exposing
-            // degradation and would give a fake 100%).
-            let mut best: Option<f64> = None;
-            for cf_u in [cf as f64, cf as f64 * 1000.0] {
-                for cd_u in [cd as f64, cd as f64 * 10.0, cd as f64 * 100.0,
-                             cd as f64 * 1000.0, cd as f64 / 10.0] {
-                    if cd_u <= 0.0 {
-                        continue;
-                    }
-                    let pct = cf_u / cd_u * 100.0;
-                    if (30.0..100.0).contains(&pct) {
-                        if best.is_none() || pct > best.unwrap() {
-                            best = Some(pct);
-                            cf_mah = Some(cf_u / 1000.0);
-                            cd_mah = Some(cd_u / 1000.0);
-                        }
-                    }
-                }
-            }
-            if let Some(h) = best {
-                health = Some(h);
-                let desc = if h >= 90.0 {
-                    "Excellent"
-                } else if h >= 80.0 {
-                    "Good"
-                } else if h >= 70.0 {
-                    "Fair - degrading, may need replacement soon"
-                } else if h >= 50.0 {
-                    "Poor - significant capacity loss"
-                } else {
-                    "Critical - replace the battery"
-                };
-                out.push(format!("   Battery health : {}%  ({})", (h.round() as i64), desc));
-                out.push(format!(
-                    "   Full capacity  : {:.0} mAh  (design {:.0} mAh)",
-                    cf_mah.unwrap_or(0.0),
-                    cd_mah.unwrap_or(0.0)
-                ));
-            } else {
-                out.push("   Battery health : not estimable  (fuel gauge reports full capacity == design capacity; the kernel is not exposing degradation on this device)".to_string());
-                out.push(format!(
-                    "   Full capacity  : {:.0} mAh  (design {:.0} mAh)",
-                    cf as f64 / 1000.0,
-                    cd as f64 / 1000.0
-                ));
-            }
-        }
-    } else {
-        out.push("   (charge_full/design not readable - health estimate unavailable without fuel-gauge access)".to_string());
+    if let Some(h) = health {
+        out.push(format!(
+            "   Capacity health      : {:.0}%  ({})",
+            h.round(),
+            battery_tier(Some(h))
+        ));
     }
 
-    // Current level.
-    if let Some(cap) = sysfs("/sys/class/power_supply/battery/capacity") {
-        out.push(format!("   Battery level    : {}%", cap));
-    }
-    // Read the other sysfs nodes.
-    for (label, path, scale) in [
-        ("Current draw", "/sys/class/power_supply/battery/current_now", 1000.0),
-        ("Voltage", "/sys/class/power_supply/battery/voltage_now", 1000.0),
-        ("Temp (raw)", "/sys/class/power_supply/battery/temp", 10.0),
-        ("Status", "/sys/class/power_supply/battery/status", 1.0),
-        ("Technology", "/sys/class/power_supply/battery/technology", 1.0),
-        ("Cycle count", "/sys/class/power_supply/battery/cycle_count", 1.0),
-        ("Health (kernel)", "/sys/class/power_supply/battery/health", 1.0),
-    ] {
-        if let Some(v) = sysfs(path) {
-            let shown = if label == "Current draw" {
-                format!("{:.0} mA", v.parse::<f64>().unwrap_or(0.0) / scale)
-            } else if label == "Voltage" {
-                format!("{:.0} mV", v.parse::<f64>().unwrap_or(0.0) / scale)
-            } else if label == "Temp (raw)" {
-                format!("{:.1} C", v.parse::<f64>().unwrap_or(0.0) / scale)
-            } else {
-                v
-            };
-            out.push(format!("   {:<15}: {}", label, shown));
-        }
-    }
-    out.push(String::new());
+    let level = num(&snap, "capacity");
+    let kernel_health = field(&snap, "health").unwrap_or("-").to_string();
+    let cycles = num(&snap, "cycle_count");
+    let technology = field(&snap, "technology").unwrap_or("-").to_string();
+    let status = field(&snap, "status").unwrap_or("-").to_string();
+    let online = num(&snap, "online").unwrap_or(0.0) > 0.5;
+    let charging = online
+        || matches!(status.as_str(), "Charging" | "Full" | "Not charging");
+    let idle_v = num(&snap, "voltage_now").and_then(battery_volts);
+    let idle_ma = num(&snap, "current_now").map(battery_milliamps);
+    let idle_temp = num(&snap, "temp").map(|t| t / 10.0);
 
-    // -- load test (auto-run) --
-    out.push("--- Load test (auto) ---".to_string());
-    // idle
-    let idle_v = sysfs("/sys/class/power_supply/battery/voltage_now")
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|v| v / 1000.0);
-    let idle_t = sysfs("/sys/class/power_supply/battery/temp")
-        .and_then(|v| v.parse::<f64>().ok())
-        .map(|v| v / 10.0);
+    out.push(format!("   Charge level        : {}", level.map(|l| format!("{l:.0}%")).unwrap_or_else(|| "n/a".into())));
+    out.push(format!("   Status              : {status}{}", if charging { " (on power)" } else { "" }));
+    out.push(format!("   Kernel health       : {kernel_health}"));
+    out.push(format!("   Cycle count         : {}", cycles.map(|c| format!("{c:.0}")).unwrap_or_else(|| "not exposed".into())));
+    out.push(format!("   Technology          : {technology}"));
     if let Some(v) = idle_v {
         out.push(format!(
-            "   idle voltage : {:.3} V  temp {:.1} C",
-            v,
-            idle_t.unwrap_or(0.0)
+            "   Idle voltage        : {v:.3} V  {:.0} mA  {:.1} C",
+            idle_ma.unwrap_or(0.0),
+            idle_temp.unwrap_or(0.0)
         ));
+    }
+    out.push(String::new());
+
+    // -- load test --------------------------------------------------------
+    out.push("--- Load test (automatic) ---".to_string());
+    let mut sag_mv: Option<f64> = None;
+    let mut r_mohm: Option<f64> = None;
+
+    let skip = if charging {
+        Some(
+            "skipped: the phone is on a charger, and a powered rail hides the voltage sag - \
+             unplug it and run again for the resistance reading",
+        )
+    } else if level.map(|l| l < 20.0).unwrap_or(false) {
+        Some("skipped: charge level is below 20%, too low to stress safely")
+    } else if idle_v.is_none() {
+        Some("skipped: voltage_now is unreadable on this device")
     } else {
-        out.push("   idle voltage : n/a".to_string());
-    }
+        None
+    };
 
-    // stress the phone
-    for cmd in [
-        "svc wifi enable",
-        "svc data enable",
-        "settings put system screen_brightness_mode 0",
-        "settings put system screen_brightness 255",
-        "input keyevent KEYCODE_WAKEUP",
-    ] {
-        let _ = adb::shell_cli(&serial, 10_000, &[cmd.to_string()]);
-    }
-    let _ = adb::shell_cli(
-        &serial,
-        8_000,
-        &["nohup sh -c 'i=0; while [ $i -lt 10000000 ]; do i=$((i+1)); done' >/dev/null 2>&1 &".to_string()],
-    );
-
-    let mut samples: Vec<f64> = Vec::new();
-    let start = std::time::Instant::now();
-    while start.elapsed().as_secs_f64() < 14.0 {
-        if let Some(v) = sysfs("/sys/class/power_supply/battery/voltage_now")
-            .and_then(|v| v.parse::<f64>().ok())
-        {
-            samples.push(v / 1000.0);
-        }
-        thread::sleep(Duration::from_millis(800));
-    }
-    // restore brightness
-    let _ = adb::shell_cli(&serial, 10_000, &["settings put system screen_brightness 128".to_string()]);
-
-    if samples.is_empty() {
-        out.push("   [error] load test: no voltage samples read".to_string());
+    if let Some(reason) = skip {
+        out.push(format!("   {reason}"));
     } else {
-        let load_v = samples.iter().cloned().fold(f64::INFINITY, f64::min);
-        let load_t = sysfs("/sys/class/power_supply/battery/temp")
-            .and_then(|v| v.parse::<f64>().ok())
-            .map(|v| v / 10.0)
-            .unwrap_or(0.0);
-        out.push(format!("   samples read      : {}", samples.len()));
-        out.push(format!("   min voltage       : {:.3} V", samples.iter().cloned().fold(f64::INFINITY, f64::min)));
-        out.push(format!("   max voltage       : {:.3} V", samples.iter().cloned().fold(f64::NEG_INFINITY, f64::max)));
-        out.push(format!("   min voltage under load: {:.3} V  temp {:.1} C", load_v, load_t));
-        if let Some(iv) = idle_v {
-            let sag = (iv - load_v) * 1000.0;
-            out.push(format!("   voltage sag   : {:.0} mV", sag));
-            // internal resistance estimate: R = sag / load_current. Read current_now under load.
-            let load_current_ma = sysfs("/sys/class/power_supply/battery/current_now")
-                .and_then(|v| v.parse::<f64>().ok())
-                .map(|v| (v / 1000.0).abs())
-                .unwrap_or(0.0);
-            if load_current_ma > 0.0 {
-                let r_int = sag / load_current_ma; // mV / mA = ohms
-                out.push(format!("   est. internal R : {:.0} mOhm (load {:.0} mA)", r_int * 1000.0, load_current_ma));
+        // Idle baseline (median of a short quiet window).
+        let mut idle_samples = Vec::new();
+        for _ in 0..6 {
+            if let Some(v) = num(&snapshot(&serial), "voltage_now").and_then(battery_volts) {
+                idle_samples.push(v);
             }
-            // verdict
-            let replace = health.map(|h| h < 70.0).unwrap_or(false) || sag > 250.0;
-            let verdict = if replace {
-                "REPLACE - battery is degraded"
-            } else if health.map(|h| h >= 90.0).unwrap_or(false) && sag <= 100.0 {
-                "Excellent - battery is healthy"
-            } else if health.map(|h| h >= 80.0).unwrap_or(false) {
-                "Good - battery is OK"
-            } else if health.map(|h| h >= 70.0).unwrap_or(false) {
-                "Fair - degrading, monitor"
-            } else {
-                "OK - no severe degradation detected"
-            };
-            out.push(format!("   >>> VERDICT: {}", verdict));
+            thread::sleep(Duration::from_millis(250));
+        }
+        let base_v = battery_median(idle_samples).or(idle_v);
+
+        // Remember the user's brightness so the stress cannot leave it pinned.
+        let orig_brightness = adb_shell_text(&serial, 8_000, "settings get system screen_brightness")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty());
+
+        out.push("   stressing CPU + screen for ~12 s (brightness will be restored)...".to_string());
+        let _ = adb_shell_text(&serial, 8_000, "settings put system screen_brightness 255");
+        let _ = adb_shell_text(
+            &serial,
+            8_000,
+            "for i in 1 2 3 4 5 6 7 8; do nohup yes >/dev/null 2>&1 </dev/null & done; echo ok",
+        );
+
+        let mut voltages: Vec<f64> = Vec::new();
+        let mut currents: Vec<f64> = Vec::new();
+        let mut temps: Vec<f64> = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(12) {
+            let s = snapshot(&serial);
+            if let Some(v) = num(&s, "voltage_now").and_then(battery_volts) {
+                voltages.push(v);
+            }
+            if let Some(i) = num(&s, "current_now") {
+                currents.push(battery_milliamps(i));
+            }
+            if let Some(t) = num(&s, "temp") {
+                temps.push(t / 10.0);
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+
+        // Stop the stress first, then restore the display.
+        let _ = adb_shell_text(&serial, 8_000, "pkill yes; true");
+        match orig_brightness {
+            Some(b) => {
+                let _ = adb_shell_text(
+                    &serial,
+                    8_000,
+                    &format!("settings put system screen_brightness {b}"),
+                );
+            }
+            None => {
+                let _ = adb_shell_text(&serial, 8_000, "settings delete system screen_brightness");
+            }
+        }
+
+        // Settled part of the load window (skip the first 2 s ramp).
+        let settled: Vec<f64> = voltages.iter().skip(voltages.len().min(4)).cloned().collect();
+        let load_v = battery_median(settled).or_else(|| battery_median(voltages.clone()));
+        let load_ma = battery_median(currents.clone()).unwrap_or(0.0);
+        let load_temp = temps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+
+        out.push(format!("   Samples             : {} voltage, {} current", voltages.len(), currents.len()));
+
+        match (base_v, load_v) {
+            (Some(b), Some(l)) => {
+                let sag = (b - l) * 1000.0;
+                out.push(format!("   Idle / under load   : {b:.3} V  ->  {l:.3} V"));
+                out.push(format!("   Voltage sag         : {:.0} mV", sag));
+                if load_ma >= 150.0 {
+                    // mV / mA == ohm
+                    let r = sag / load_ma * 1000.0;
+                    out.push(format!(
+                        "   Load current        : {:.0} mA   (idle {:.0} mA)",
+                        load_ma,
+                        idle_ma.unwrap_or(0.0)
+                    ));
+                    out.push(format!("   Est. internal R     : {r:.0} mOhm"));
+                    sag_mv = Some(sag);
+                    r_mohm = Some(r);
+                } else {
+                    out.push(
+                        "   [warn] the CPU stress did not draw measurable current (under \
+                         150 mA) - no resistance estimate is trustworthy on this device"
+                            .to_string(),
+                    );
+                    sag_mv = Some(sag);
+                }
+                if load_temp.is_finite() {
+                    out.push(format!("   Temp under load     : {load_temp:.1} C"));
+                }
+            }
+            _ => {
+                out.push("   [error] load test: no usable voltage samples".to_string());
+            }
         }
     }
     out.push(String::new());
-    out.push("Health below 80% means noticeable runtime loss; below 60%".to_string());
-    out.push("the battery should be replaced.".to_string());
-    out.push("Internal resistance above ~250 mOhm or sag >250mV indicates a worn cell.".to_string());
+
+    // -- verdict ----------------------------------------------------------
+    let replace = health.map(|h| h < 70.0).unwrap_or(false)
+        || sag_mv.map(|s| s > 250.0).unwrap_or(false)
+        || r_mohm.map(|r| r > 250.0).unwrap_or(false)
+        || cycles.map(|c| c > 800.0).unwrap_or(false)
+        || matches!(
+            kernel_health.as_str(),
+            "Overheat" | "Cold" | "Dead" | "Unspecified failure"
+        );
+
+    let verdict = if replace {
+        "REPLACE - the battery is worn".to_string()
+    } else {
+        match (health, sag_mv) {
+            (Some(h), Some(s)) if h >= 90.0 && s < 100.0 => "Excellent - battery is healthy".into(),
+            (Some(h), _) if h >= 80.0 => "Good - normal capacity for its age".into(),
+            (Some(h), _) if h >= 70.0 => "Fair - degrading, monitor runtime".into(),
+            (Some(h), _) if h >= 50.0 => "Poor - plan a replacement".into(),
+            (None, Some(s)) if s > 100.0 => format!(
+                "Capacity wear is not exposed by the gauge; the {s:.0} mV sag under load \
+                 is high for a fresh cell - watch for unexpected shutdowns"
+            ),
+            (None, Some(s)) => format!(
+                "No capacity wear exposed by the gauge; the {s:.0} mV sag under load \
+                 looks healthy"
+            ),
+            (None, None) => match cycles {
+                Some(c) if c <= 300.0 => format!(
+                    "No capacity wear exposed by the gauge and only {c:.0} cycles - run it \
+                     unplugged to measure the sag for a definite verdict"
+                ),
+                Some(c) => format!(
+                    "No capacity wear exposed by the gauge, {c:.0} cycles - run it unplugged \
+                     to measure the sag for a definite verdict"
+                ),
+                None => "Not conclusive - the gauge exposes neither capacity wear nor load \
+                         behaviour"
+                    .into(),
+            },
+            _ => "Not conclusive - the gauge exposes neither capacity wear nor load behaviour"
+                .into(),
+        }
+    };
+
+    out.push("--- Verdict ---".to_string());
+    if let Some(h) = health {
+        out.push(format!("   Capacity health : {:.0}%", h.round()));
+    }
+    if let Some(s) = sag_mv {
+        out.push(format!("   Voltage sag     : {s:.0} mV"));
+    }
+    if let Some(r) = r_mohm {
+        out.push(format!("   Internal R      : {r:.0} mOhm"));
+    }
+    if let Some(c) = cycles {
+        out.push(format!("   Cycles          : {c:.0}"));
+    }
+    out.push(format!("   >>> {verdict}"));
+    out.push(String::new());
+    out.push("Reference: health >=90% excellent, >=80% good, >=70% fair, <70% replace;".to_string());
+    out.push("sag >250 mV or internal resistance >250 mOhm means a worn cell.".to_string());
+    align_battery_labels(out);
     Ok(())
+}
+
+/// Re-pad `   Label : value` lines so the battery transcript has one column.
+/// Notes (`[warn]`, `skipped:`) and the verdict arrow are left untouched.
+fn align_battery_labels(out: &mut [String]) {
+    for line in out.iter_mut() {
+        let Some(rest) = line.trim_end().strip_prefix("   ") else {
+            continue;
+        };
+        if rest.starts_with('>') || rest.starts_with('[') || rest.starts_with("skipped") {
+            continue;
+        }
+        let Some((label, value)) = rest.split_once(':') else {
+            continue;
+        };
+        let label = label.trim();
+        if label.is_empty() || label.len() > 24 {
+            continue;
+        }
+        *line = format!("   {label:<21}: {}", value.trim());
+    }
+}
+
+#[cfg(test)]
+mod battery_health_tests {
+    use super::*;
+
+    #[test]
+    fn voltage_units_are_normalised_from_microvolts_and_millivolts() {
+        // Android reports voltage_now in microvolts.
+        assert!((battery_volts(4_012_000.0).unwrap() - 4.012).abs() < 1e-9);
+        // Some kernels report millivolts.
+        assert!((battery_volts(4_012.0).unwrap() - 4.012).abs() < 1e-9);
+        // Implausible rails are rejected instead of reported as fact.
+        assert!(battery_volts(0.0).is_none());
+        assert!(battery_volts(480.0).is_none());
+    }
+
+    #[test]
+    fn current_and_capacity_are_normalised_to_ma_and_mah() {
+        assert!((battery_milliamps(238_000.0) - 238.0).abs() < 1e-9);
+        assert!((battery_milliamps(-238_000.0) - 238.0).abs() < 1e-9);
+        assert!((battery_milliamps(238.0) - 238.0).abs() < 1e-9);
+        // The regression seen on the Infinix: 64 mA arrives as 64_000 uA and
+        // must not be reported as 64_000 mA.
+        assert!((battery_milliamps(64_000.0) - 64.0).abs() < 1e-9);
+        assert!((battery_milliamp_hours(4_950_000.0) - 4950.0).abs() < 1e-9);
+        assert!((battery_milliamp_hours(4950.0) - 4950.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn median_ignores_outliers_and_handles_empty() {
+        assert_eq!(battery_median(vec![]), None);
+        assert_eq!(battery_median(vec![4.0]), Some(4.0));
+        // A single charger spike must not become the "loaded" voltage.
+        assert_eq!(battery_median(vec![3.70, 3.71, 4.20, 3.69, 3.70]), Some(3.70));
+    }
+
+    #[test]
+    fn tiers_follow_the_documented_thresholds() {
+        assert!(battery_tier(Some(95.0)).starts_with("Excellent"));
+        assert!(battery_tier(Some(90.0)).starts_with("Excellent"));
+        assert!(battery_tier(Some(80.0)).starts_with("Good"));
+        assert!(battery_tier(Some(70.0)).starts_with("Fair"));
+        assert!(battery_tier(Some(50.0)).starts_with("Poor"));
+        assert!(battery_tier(Some(49.0)).starts_with("Critical"));
+        assert!(battery_tier(None).contains("not estimable"));
+    }
+
+    #[test]
+    fn labels_align_and_notes_are_left_alone() {
+        let mut out = vec![
+            "   Voltage sag         : 40 mV".to_string(),
+            "   Est. internal R     : 120 mOhm".to_string(),
+            "   [warn] stress did not draw current".to_string(),
+            "   skipped: charger attached".to_string(),
+            "   >>> REPLACE - the battery is worn".to_string(),
+        ];
+        align_battery_labels(&mut out);
+        assert_eq!(out[0], "   Voltage sag          : 40 mV");
+        assert_eq!(out[1], "   Est. internal R      : 120 mOhm");
+        assert_eq!(out[2], "   [warn] stress did not draw current");
+        assert_eq!(out[3], "   skipped: charger attached");
+        assert_eq!(out[4], "   >>> REPLACE - the battery is worn");
+    }
 }
 
 /// `kg_state_check` — Knox Guard state via ADB properties.
