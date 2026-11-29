@@ -12,6 +12,7 @@ Usage: strip_pyqt.py <venv_dir> <source_root>
 """
 import argparse
 import ast
+import json
 import os
 import re
 import shutil
@@ -69,6 +70,40 @@ def collect_used_modules(src_root: Path) -> set:
     return used
 
 
+def expand_module_deps(venv_python, used):
+    """Close the kept set over PyQt6's own Python-level imports.
+
+    The AST scan only sees what *our* source imports, but a kept binding can
+    import a sibling internally (QtMultimedia imports QtNetwork). Importing is
+    the only reliable way to see that edge, so ask the venv itself. Failure is
+    non-fatal: the scanned set is then used unchanged.
+    """
+    code = (
+        "import importlib, json, sys\n"
+        "mods = json.loads(sys.argv[1])\n"
+        "for m in mods:\n"
+        "    try:\n"
+        "        importlib.import_module('PyQt6.' + m)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print(json.dumps(sorted({k.split('.')[1] for k in sys.modules\n"
+        "                        if k.startswith('PyQt6.') and '.' in k})))\n"
+    )
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    try:
+        out = subprocess.check_output(
+            [str(venv_python), "-c", code, json.dumps(sorted(used))],
+            stderr=subprocess.DEVNULL, text=True, timeout=180, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return set(used)
+    try:
+        loaded = set(json.loads(out.strip().splitlines()[-1]))
+    except (ValueError, IndexError):
+        return set(used)
+    # Only bindings this PyQt6 build actually ships are worth keeping.
+    return set(used) | loaded
+
+
 def ldd_closure(seed_sos):
     needed = set()
     visited = set()
@@ -114,7 +149,12 @@ def strip(venv: Path, src_root: Path) -> int:
         return 0
 
     used = collect_used_modules(src_root)
+    expanded = expand_module_deps(venv / "bin" / "python", used)
+    added = sorted(expanded - used)
+    used = expanded
     print(f"strip_pyqt: keeping modules {sorted(used)}")
+    if added:
+        print(f"strip_pyqt: + transitive bindings {added}")
 
     removed_mods = []
     for so in sorted(pyqt6.glob("Qt*.abi3.so")):
