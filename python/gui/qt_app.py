@@ -8807,6 +8807,34 @@ class FlashPilotWindow(
                     self._style_combo(combo)
                 except Exception:
                     pass
+        # Rebuild the floating AI panel so it picks up the new theme colors.
+        if hasattr(self, "_ai_panel") and self._ai_panel is not None:
+            try:
+                # Re-apply the panel's stylesheet with current C values.
+                self._ai_panel.setStyleSheet(
+                    f"QFrame#aifloat {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,"
+                    f" stop:0 {C['card']}, stop:1 {C['inset']});"
+                    f" border: 1px solid {C['border_hi']}; border-radius: 12px; }}"
+                )
+                # Re-style the close/page buttons.
+                for btn in self._ai_panel.findChildren(QPushButton):
+                    pass
+                # Update close button color.
+                for child in self._ai_panel.findChildren(QPushButton):
+                    if child.text() == "✕":
+                        child.setStyleSheet(
+                            f"QPushButton {{ background:transparent; border:none;"
+                            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
+                            f"QPushButton:hover {{ color:{C['err']}; }}"
+                        )
+                    elif child.text() == "⤢":
+                        child.setStyleSheet(
+                            f"QPushButton {{ background:transparent; border:none;"
+                            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
+                            f"QPushButton:hover {{ color:{C['accent']}; }}"
+                        )
+            except Exception:
+                pass
         # Force full repaint so cards/buttons pick up new gradients
         try:
             self.update()

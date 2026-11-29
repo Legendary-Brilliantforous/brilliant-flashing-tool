@@ -413,8 +413,8 @@ class AiPageMixin:
         page_btn.setFixedSize(20, 20)
         page_btn.setStyleSheet(
             f"QPushButton {{ background:transparent; border:none;"
-            f" color:{C['dim']}; font-size:12px; }}"
-            f"QPushButton:hover {{ color:{C['text']}; }}"
+            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
+            f"QPushButton:hover {{ color:{C['accent']}; }}"
         )
         page_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         page_btn.clicked.connect(self._ai_panel_open_page)
@@ -424,7 +424,7 @@ class AiPageMixin:
         close_btn.setFixedSize(20, 20)
         close_btn.setStyleSheet(
             f"QPushButton {{ background:transparent; border:none;"
-            f" color:{C['dim']}; font-size:11px; }}"
+            f" color:{C['text']}; font-size:13px; font-weight:700; }}"
             f"QPushButton:hover {{ color:{C['err']}; }}"
         )
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
