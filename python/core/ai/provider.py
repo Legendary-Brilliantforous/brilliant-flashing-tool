@@ -220,6 +220,12 @@ def build_request(
     headers = {"Content-Type": "application/json"}
     if config.api_key:
         headers["Authorization"] = f"Bearer {config.api_key}"
+    # OpenRouter recommends (but does not require) these headers for
+    # attribution and rate-limit tiers. Send them when the endpoint is
+    # OpenRouter so models that gate on them do not reject the request.
+    if "openrouter.ai" in (config.base_url or "").lower():
+        headers["HTTP-Referer"] = "https://github.com/flashpilot"
+        headers["X-Title"] = "FlashPilot"
     return url, headers, _openai_body(config, messages)
 
 

@@ -145,6 +145,22 @@ def test_openai_request_shape():
     assert body["stream_options"] == {"include_usage": True}
 
 
+def test_openrouter_request_adds_attribution_headers():
+    cfg = ProviderConfig(
+        preset_id="openrouter",
+        kind="openai",
+        base_url="https://openrouter.ai/api/v1",
+        model="openai/gpt-4o-mini",
+        api_key="sk-or-test",
+    )
+    _url, headers, _body = provider.build_request(
+        cfg, [{"role": "user", "content": "hi"}]
+    )
+    assert headers["Authorization"] == "Bearer sk-or-test"
+    assert headers.get("HTTP-Referer") == "https://github.com/flashpilot"
+    assert headers.get("X-Title") == "FlashPilot"
+
+
 def test_local_request_omits_usage_option_and_auth(server):
     cfg = ProviderConfig.from_preset("local")
     cfg.base_url = f"http://127.0.0.1:{server.server_address[1]}/v1"
